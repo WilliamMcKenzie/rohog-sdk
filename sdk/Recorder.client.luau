@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 
-for _, name in { "Common", "Shapes", "Screen", "World", "Effects" } do
+for _, name in { "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
 	script:WaitForChild(name)
 end
 local Common = require(script.Common)
@@ -24,6 +24,7 @@ local allUses = Shapes.allUses
 local Screen = require(script.Screen)
 local uiIds, uiSent, views, markUi, forgetUi, watchUi, lookAtUi = Screen.uiIds, Screen.uiSent, Screen.views, Screen.markUi, Screen.forgetUi, Screen.watchUi, Screen.lookAtUi
 local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Screen.readUi, Screen.onBegan, Screen.onEnded, Screen.samplePresses, Screen.sampleMouse, Screen.sampleCursor
+local Reshaped = require(script.Reshaped)
 local World = require(script.World)
 local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
 local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
@@ -381,6 +382,7 @@ local function sendKey()
 	local KEY_SIZE = 90000 -- characters sent at once, before packing
 	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
 	remote:FireServer("key")
+	Reshaped.again()
 	for _, limb in limbs do
 		limb.last = "" -- the next look at each body says everything again
 	end
@@ -461,6 +463,10 @@ task.spawn(function()
 		end
 	end
 end)
+
+if RECORD_WORLD and Common.setting("RecordReshaped", true) then
+	Reshaped.start(world)
+end
 
 local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.

@@ -318,8 +318,10 @@ do
 	end
 end
 
--- The ground, in square tiles at fixed places: fine ones close by, coarse ones far away. Each is looked at once, a few points a
--- frame, so a tile is the same in every replay of a game. The one the player stands on is looked at again, in case the game digs.
+-- The ground, in square tiles at fixed places: fine ones close by, coarse ones far away. Each is read a few points a
+-- frame. Roblox doesn't say when a game digs or fills, so they are looked at again: every other
+-- point of a tile, other ones each time, and all of it once one of those is not where it was. Those near the player often, those where
+-- something just changed most often. Only the top of the ground is kept, so a tunnel or an overhang doesn't show.
 local groundList: (list: { any }) -> ()
 local sampleGround: () -> ()
 do
@@ -364,9 +366,11 @@ do
 	top.IgnoreWater, dry.IgnoreWater = false, true
 
 	local tiles: { [string]: any } = {}
+	local AGAIN = { 2.5, 12 } -- seconds until a tile is read again, by level. The coarsest is read once
+	local NEAR, NEAR_AGAIN, HOT_AGAIN, HOT = 40, 0.7, 0.4, 4 -- studs, seconds, seconds after a change, and for how long
 	local work: any, chooseAt, digAt = nil, 0, 0
 	local function begin(key: string, cell: number, x: number, z: number, high: number)
-		work = { key = key, cell = cell, x = x, z = z, high = high, h = table.create(POINTS ^ 2), w = table.create(POINTS ^ 2), m = {}, of = {}, at = 0, wet = false, some = false }
+		work = { key = key, cell = cell, x = x, z = z, high = high, h = table.create(POINTS ^ 2), w = table.create(POINTS ^ 2), m = {}, kinds = table.create(POINTS ^ 2), of = {}, at = 0, wet = false, some = false }
 	end
 	local function choose(eye: Vector3)
 		local best, bestFar, high = nil, math.huge, math.round(eye.Y / 1000) * 1000 + 1000
@@ -391,12 +395,9 @@ do
 			begin(table.unpack(best))
 			return
 		end
-		local now_ = os.clock()
-		if now_ - digAt > 3 then
-			digAt = now_
-			local wide = LEVELS[1].cell * (POINTS - 1)
-			local a, b = eye.X // wide, eye.Z // wide
-			begin(`1 {a} {b}`, LEVELS[1].cell, a * wide, b * wide, high)
+		local at = os.clock()
+		if at - digAt > 3 then
+			digAt = at
 			for key, tile in tiles do -- far behind the player
 				if tile.level < 3 and (Vector3.new(tile.x, eye.Y, tile.z) - eye).Magnitude > LEVELS[tile.level].reach * 2.5 then
 					tiles[key] = nil
@@ -406,13 +407,44 @@ do
 				end
 			end
 		end
+		local late, lateKey, lateTile = 1, nil :: string?, nil :: any
+		for key, tile in tiles do
+			local wait = AGAIN[tile.level]
+			if wait then
+				local wide = LEVELS[tile.level].cell * (POINTS - 1)
+				local far = math.max(tile.x - eye.X, eye.X - tile.x - wide, tile.z - eye.Z, eye.Z - tile.z - wide)
+				if far <= LEVELS[tile.level].reach then
+					wait = if at < tile.hot then HOT_AGAIN elseif tile.level == 1 and far < NEAR then NEAR_AGAIN else wait
+					local over = (at - tile.read) / wait
+					if over > late then
+						late, lateKey, lateTile = over, key, tile
+					end
+				end
+			end
+		end
+		if lateKey then
+			begin(lateKey, LEVELS[lateTile.level].cell, lateTile.x, lateTile.z, high)
+			lateTile.turn = (lateTile.turn or 0) + 1
+			work.old, work.at = lateTile, lateTile.turn % 2 + lateTile.turn // 2 % 2 * POINTS
+		end
+	end
+	local function heat(tile: any) -- a hole seldom stops at the edge of a tile
+		local wide = LEVELS[tile.level].cell * (POINTS - 1)
+		for _, other in tiles do
+			if other.level == tile.level and math.abs(other.x - tile.x) <= wide and math.abs(other.z - tile.z) <= wide then
+				if other ~= tile then
+					other.read = 0 -- now, so a pool doesn't fill half by half
+				end
+				other.hot, chooseAt = os.clock() + HOT, 0
+			end
+		end
 	end
 	local function finish()
 		local done = work
 		work = nil
 		local known = tiles[done.key]
 		if not done.some and not (known and known.info) then
-			tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z }
+			tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, read = os.clock(), hot = 0, h = done.h, w = done.w, kinds = done.kinds }
 			return
 		end
 		local terrain = workspace.Terrain
@@ -443,11 +475,16 @@ do
 			end
 			if set then
 				log({ t = now(), ["do"] = "world.change", id = known.info.id, set = set })
+				heat(known)
 			end
+			known.read, known.h, known.w, known.kinds = os.clock(), done.h, done.w, done.kinds
 			return
 		end
 		fresh.shape, fresh.id, fresh.t, fresh.cell, fresh.x, fresh.z = "ground", newId(), now(), done.cell, done.x, done.z
-		tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, info = fresh }
+		tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, read = os.clock(), hot = 0, h = done.h, w = done.w, kinds = done.kinds, info = fresh }
+		if known then -- there was nothing here before
+			heat(tiles[done.key])
+		end
 		table.insert(hub.batch.world, table.clone(fresh))
 	end
 	function sampleGround()
@@ -466,7 +503,7 @@ do
 		end
 		local down, fine = Vector3.new(0, -4000, 0), 16 / work.cell
 		repeat
-			local index = work.at
+			local index, old = work.at, work.old
 			local from = Vector3.new(work.x + index % POINTS * work.cell, work.high, work.z + index // POINTS * work.cell)
 			local hit = workspace:Raycast(from, down, top)
 			local wet = false
@@ -474,7 +511,27 @@ do
 				wet, work.wet, work.some = math.round(hit.Position.Y * 4), true, true
 				hit = workspace:Raycast(from, down, dry)
 			end
+			if old then
+				local height, kind = if hit then math.round(hit.Position.Y * fine) else false, if hit then hit.Material else false
+				if old.h[index + 1] ~= height or old.w[index + 1] ~= wet or old.kinds[index + 1] ~= kind then
+					begin(work.key, work.cell, work.x, work.z, work.high) -- it changed, so read all of it
+					return
+				end
+				work.at += 2
+				if work.at // POINTS > index // POINTS then -- on to the next row but one
+					work.at = (index // POINTS + 2) * POINTS + old.turn % 2
+				end
+				if work.at >= POINTS ^ 2 then
+					old.read, work = os.clock(), nil
+					if old.read < old.hot then
+						chooseAt = 0
+					end
+					return
+				end
+				continue
+			end
 			work.w[index + 1] = wet
+			work.kinds[index + 1] = if hit then hit.Material else false
 			work.h[index + 1] = if hit then math.round(hit.Position.Y * fine) else false
 			local letter = 0
 			if hit then

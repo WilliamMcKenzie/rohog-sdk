@@ -79,6 +79,7 @@ Add these as attributes on the `Rohog` folder. All are optional.
 | Attribute | Default | |
 | --- | --- | --- |
 | `RecordWorld` | `true` | parts, models and terrain |
+| `RecordReshaped` | `true` | models your game reshapes while it runs, such as melting ice. Needs `RecordWorld` |
 | `RecordLighting` | `true` | sun, sky, fog and lamps |
 | `RecordEffects` | `true` | beams, trails, highlights and particles |
 | `RecordUi` | `true` | the player's screen, and labels that float in the world |

@@ -840,7 +840,7 @@ local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 
-for _, name in { "Common", "Shapes", "Screen", "World", "Effects" } do
+for _, name in { "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
 	script:WaitForChild(name)
 end
 local Common = require(script.Common)
@@ -854,6 +854,7 @@ local allUses = Shapes.allUses
 local Screen = require(script.Screen)
 local uiIds, uiSent, views, markUi, forgetUi, watchUi, lookAtUi = Screen.uiIds, Screen.uiSent, Screen.views, Screen.markUi, Screen.forgetUi, Screen.watchUi, Screen.lookAtUi
 local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Screen.readUi, Screen.onBegan, Screen.onEnded, Screen.samplePresses, Screen.sampleMouse, Screen.sampleCursor
+local Reshaped = require(script.Reshaped)
 local World = require(script.World)
 local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
 local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
@@ -1211,6 +1212,7 @@ local function sendKey()
 	local KEY_SIZE = 90000 -- characters sent at once, before packing
 	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
 	remote:FireServer("key")
+	Reshaped.again()
 	for _, limb in limbs do
 		limb.last = "" -- the next look at each body says everything again
 	end
@@ -1291,6 +1293,10 @@ task.spawn(function()
 		end
 	end
 end)
+
+if RECORD_WORLD and Common.setting("RecordReshaped", true) then
+	Reshaped.start(world)
+end
 
 local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
@@ -3293,6 +3299,263 @@ return {
 	wholeScreen = wholeScreen, markUi = markUi, forgetUi = forgetUi, watchUi = watchUi, lookAtUi = lookAtUi, readUi = readUi, onEnded = onEnded,
 	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor,
 }
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RReshaped"><Properties><string name="Name">Reshaped</string><ProtectedString name="Source">--!strict
+-- Models a game reshapes while it runs, such as melting ice. A model that can't change is never looked at. One built in
+-- code gets a quick look now and then, and only when its shape changed are the triangles that came and went saved.
+local Common = require(script.Parent.Common)
+local log, now, spent, trouble = Common.log, Common.now, Common.spent, Common.trouble
+
+local MOST_SEEN = 2500 -- a model with more solid triangles than this is left out. A mostly see-through model is left out too
+local MOST_FACES = 5000 -- and one with more than this isn't even read
+local SAVED, REFILL = 1200, 200 -- triangles that can be saved at once, and how many more each second, for all models together
+local STEP = 0.75 -- seconds between saves of a model that keeps changing. Longer once those triangles are used up
+local GRID = 0.1 -- points are rounded to this, in studs. Finer for small models
+local RANGE = 250 -- studs from the camera
+local SLICE = 0.0003 -- seconds a frame
+
+type Watched = { mesh: any, parts: { BasePart }, due: number, still: number, sum: number?, seen: { [string]: number }?, next: number, whole: boolean, same: number, size: number? }
+local watched: { [any]: Watched } = {}
+
+local Reshaped = {}
+
+function Reshaped.watch(part: any)
+	local content = part.MeshContent
+	if content.SourceType ~= Enum.ContentSourceType.Object then
+		return
+	end
+	local one = watched[content.Object]
+	if not one then
+		one = { mesh = content.Object, parts = {}, due = 0, still = 0, next = 0, whole = false, same = 0 }
+		watched[content.Object] = one
+	end
+	if not table.find(one.parts, part) then
+		table.insert(one.parts, part)
+	end
+end
+
+-- The server throws away what came before a full picture, so each changed model is said again in full.
+function Reshaped.again()
+	for _, one in watched do
+		if one.seen then
+			one.whole, one.due, one.sum = true, 0, nil
+		end
+	end
+end
+
+function Reshaped.start(world: any)
+	local began = os.clock()
+	local function rest()
+		if os.clock() - began &gt; SLICE then
+			spent("reshaped", os.clock() - began)
+			task.wait()
+			began = os.clock()
+		end
+	end
+	-- One number for where every point is and which color every corner has.
+	local function sumOf(mesh: any): number?
+		local points, faces = mesh:GetVertices(), mesh:GetFaces()
+		if #faces &gt; MOST_FACES then
+			return nil
+		end
+		local sum = #points * 7 + #faces * 13
+		if #points &gt; 0 and #faces &gt; 0 then
+			local at, inks = mesh:BatchGetValues(points), mesh:BatchGetFaceAttributes(Enum.MeshAttribute.Color, faces)
+			rest()
+			for i, p in at do
+				sum += (p.X + p.Y * 3 + p.Z * 7) * (i % 101 + 1)
+			end
+			for i, c in inks do
+				sum += (tonumber(c[1]) or 0) * (i % 97 + 1) % 8191
+			end
+		end
+		rest()
+		return sum
+	end
+	local room, roomAt = SAVED, began -- goes below zero after a big change, and then the next one waits
+
+	local function look(one: Watched, part: BasePart)
+		local mesh = one.mesh
+		local sum = sumOf(mesh)
+		if not sum then
+			one.due = os.clock() + 10
+			return
+		end
+		local first = one.sum == nil and not one.whole
+		if sum == one.sum or first then
+			one.sum, one.same, one.size = sum, now(), mesh and #mesh:GetVertices() * 65536 + #mesh:GetFaces()
+			one.still += 1
+			one.due = os.clock() + (if one.still &lt; 20 then 1 else 2)
+			return
+		end
+		one.still, one.due = 0, os.clock() + STEP
+		room, roomAt = math.min(SAVED, room + (os.clock() - roomAt) * REFILL), os.clock()
+		if room &lt;= 0 then
+			return
+		end
+		-- Everything is read in one go, so it fits together. Working it out can take a few frames.
+		-- The change came somewhere between when the old shape was last seen and now. The replay shows both for that long, so
+		-- there is never a gap where the game swapped a part for a piece of this model.
+		local t, seenAt = one.same, now()
+		local points, faces = mesh:GetVertices(), mesh:GetFaces()
+		local at, corners = mesh:BatchGetValues(points), mesh:BatchGetFaceAttributes(Enum.MeshAttribute.Vertex, faces)
+		local inks = mesh:BatchGetFaceAttributes(Enum.MeshAttribute.Color, faces)
+		local colorIds = mesh:GetColors()
+		local colors, alphas = {}, {}
+		if #colorIds &gt; 0 then
+			colors, alphas = mesh:BatchGetValues(colorIds)
+		end
+		local picked = {} -- a few triangles from all over it, to see how it is shaded
+		for i = 1, #faces, math.max(1, #faces // 12) do
+			table.insert(picked, faces[i])
+		end
+		local ups = if #faces &gt; 0 then mesh:BatchGetFaceAttributes(Enum.MeshAttribute.Normal, picked) else {}
+		local up = ups[1] and ups[1][1]
+		local soft = false -- its corners lean different ways, so it looks round
+		for _, each in ups do
+			if each[1] and each[2] and each[1] ~= each[2] and not soft then
+				local a, b = mesh:GetNormal(each[1]), mesh:GetNormal(each[2])
+				soft = a ~= nil and b ~= nil and a:Dot(b) &lt; 0.999
+			end
+			if each[1] ~= up or each[2] ~= up or each[3] ~= up then
+				up = nil
+			end
+		end
+		local normal = if up then mesh:GetNormal(up) else nil
+		-- With as many points and triangles as before, points only moved, such as a dented sheet or waves. Then the new shape simply
+		-- takes the old one's place, because both at once would look like two sheets.
+		local size = #points * 65536 + #faces
+		if size == one.size then
+			t = seenAt
+		end
+		one.size = size
+		rest()
+		local pointAt, colorAt = {}, {}
+		for i, id in points do
+			pointAt[id] = i
+		end
+		rest()
+		for i, id in colorIds do
+			colorAt[id] = i
+		end
+		rest()
+		local own = (part :: any).MeshSize
+		local scale = part.Size / Vector3.new(math.max(own.X, 1e-3), math.max(own.Y, 1e-3), math.max(own.Z, 1e-3))
+		local grid = math.min(GRID, math.max(part.Size.X, part.Size.Y, part.Size.Z) / 100)
+		local places: { string } = {}
+		local tints: { string } = {}
+		local before, seen, add, count, total = one.seen or {}, {}, {}, one.next, 0
+		local faint = 0
+		for i, corner in corners do
+			local ink = inks[i]
+			local said, clear = {}, 0
+			for k = 1, 3 do
+				local p = pointAt[corner[k]]
+				if not places[p] then
+					local v = at[p] * scale / grid
+					places[p] = string.format("%d,%d,%d", math.round(v.X), math.round(v.Y), math.round(v.Z))
+				end
+				local c = ink and colorAt[ink[k]]
+				if c and alphas[c] &lt; 0.75 then
+					clear += 1
+				end
+				if c and not tints[c] then
+					local v = colors[c]
+					tints[c] = string.format("%d", math.round(v.R * 16) * 289 + math.round(v.G * 16) * 17 + math.round(v.B * 16))
+				end
+				said[k] = places[p] .. "," .. (if c then tints[c] else "4912")
+			end
+			if clear == 3 and ink and alphas[colorAt[ink[1]]] &gt; 0.05 then
+				faint += 1
+			end
+			if clear == 0 and places[pointAt[corner[1]]] ~= places[pointAt[corner[2]]] and places[pointAt[corner[2]]] ~= places[pointAt[corner[3]]] and places[pointAt[corner[1]]] ~= places[pointAt[corner[3]]] then
+				local key = table.concat(said, ",")
+				if not seen[key] then
+					total += 1
+					if before[key] and not one.whole then
+						seen[key] = before[key]
+					else
+						seen[key] = count
+						count += 1
+						table.insert(add, key)
+					end
+				end
+			end
+			if i % 4 == 0 then
+				rest()
+			end
+		end
+		if total &gt; MOST_SEEN or faint &gt; total then
+			one.sum, one.due = sum, os.clock() + 10
+			return
+		end
+		local gone = {}
+		if one.seen and not one.whole then
+			for key, number in before do
+				if not seen[key] then
+					table.insert(gone, number)
+				end
+			end
+			rest()
+		end
+		local whole = one.whole or not one.seen
+		one.sum, one.same = sum, seenAt
+		if not whole and #add == 0 and #gone == 0 then
+			return
+		end
+		room -= #add
+		local entry: any = { t = t, seen = seenAt, ["do"] = "world.reshape", grid = grid, from = one.next, add = table.concat(add, ";"), gone = gone, all = if whole then true else nil, soft = if soft then true else nil }
+		if normal then
+			entry.up = { math.round(normal.X * 100) / 100, math.round(normal.Y * 100) / 100, math.round(normal.Z * 100) / 100 }
+		end
+		one.seen, one.next, one.whole = seen, count, false
+		for _, each in one.parts do
+			if world[each] then
+				local mine = table.clone(entry)
+				mine.id = world[each].id
+				log(mine)
+			end
+		end
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(if next(watched) then 0.05 else 1)
+			began = os.clock()
+			local camera, best, part, near = workspace.CurrentCamera, nil :: Watched?, nil :: BasePart?, RANGE
+			for key, one in watched do
+				if one.due &lt;= began and camera then
+					for i = #one.parts, 1, -1 do
+						local each = one.parts[i]
+						if not each.Parent then
+							table.remove(one.parts, i)
+						elseif world[each] then
+							local away = each.CFrame:PointToObjectSpace(camera.CFrame.Position):Abs() - each.Size / 2
+							local far = Vector3.new(math.max(away.X, 0), math.max(away.Y, 0), math.max(away.Z, 0)).Magnitude
+							if far &lt; near then
+								best, part, near = one, each, far
+							elseif far &gt; RANGE then
+								one.due = began + 4
+							end
+						end
+					end
+					if #one.parts == 0 then
+						watched[key] = nil
+					end
+				end
+			end
+			if best and part then
+				local ok, problem = pcall(look, best, part)
+				if not ok then
+					best.due = os.clock() + 30
+					trouble("reshaped", problem)
+				end
+			end
+			spent("reshaped", os.clock() - began)
+		end
+	end)
+end
+
+return Reshaped
 </ProtectedString></Properties></Item><Item class="ModuleScript" referent="RWorld"><Properties><string name="Name">World</string><ProtectedString name="Source">--!strict
 -- Parts of the world: what is there, what moves and changes, and how bodies and models with bones move.
 local Players = game:GetService("Players")
@@ -3306,13 +3569,14 @@ local newId, clean, place = Common.newId, Common.clean, Common.place
 local Shapes = require(script.Parent.Shapes)
 local wantMesh, builtMesh, bonesOf, wantScan = Shapes.wantMesh, Shapes.builtMesh, Shapes.bonesOf, Shapes.wantScan
 local Screen = require(script.Parent.Screen)
+local Reshaped = require(script.Parent.Reshaped)
 local uiIds, signs, signSpot, same, markUi = Screen.uiIds, Screen.signs, Screen.signSpot, Screen.same, Screen.markUi
 
 type Tracked = { id: number, limb: boolean, info: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, moved: number, rests: number?, loose: boolean?, spot: Vector3?, seen: CFrame?, tells: number? }
 local world: { [BasePart]: Tracked } = {}
 local order: { BasePart } = {}
 local moving: { [BasePart]: boolean } = {}
-local bending: { [BasePart]: { bones: { Bone }, last: string, pose: any } } = {} -- models with bones
+local bending: { [BasePart]: { bones: { Bone }, last: string, pose: any, looked: number?, turn: number? } } = {} -- models with bones
 local waiting: { BasePart } = {}
 local unseen: { BasePart } = {} -- parts that are hidden for now. They are saved once they show.
 
@@ -3458,6 +3722,7 @@ local function describe(part: BasePart): any
 		local content = part.MeshContent
 		if content.SourceType ~= Enum.ContentSourceType.Uri and content.SourceType ~= Enum.ContentSourceType.None then
 			info.mesh = builtMesh(part)
+			Reshaped.watch(part)
 			info.scan = wantScan(part, info.mesh, false)
 		else
 			info.mesh = wantMesh(assetId(part.MeshId))
@@ -4062,29 +4327,44 @@ local function sampleBodies()
 	end
 end
 
--- Models that bend: where each bone is, seen from its part.
+-- Models that bend: where each bone is, seen from its part. A game can have more of them close by than there is time for. Then one
+-- never seen before goes first, after that the closest ones, and one that had to wait moves up. Those out of view come last.
 local function sampleBends()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
-	local to, any, count = {}, false, 0
+	local look = if camera then camera.CFrame.LookVector else Vector3.zAxis
+	local to, any, clock = {}, false, os.clock()
+	local list: { any } = {}
 	for part, bend in bending do
-		if count &gt;= BEND_LIMIT then
-			break
+		local away = part.Position - eye
+		local far = away.Magnitude
+		if far &lt; BEND_RANGE and hiddenBy(part) &lt; 0.98 then
+			bend.turn = if not bend.pose
+				then far - 1e6
+				else far * (if away:Dot(look) &lt; -part.Size.Magnitude then 4 else 1) / (0.3 + clock - (bend.looked or 0))
+			table.insert(list, part)
 		end
-		if (part.Position - eye).Magnitude &lt; BEND_RANGE and hiddenBy(part) &lt; 0.98 then
-			count += 1
-			local origin, pose = part.CFrame:Inverse(), {}
-			for _, bone in bend.bones do
-				for _, value in place(origin * bone.TransformedWorldCFrame) do
-					table.insert(pose, value)
-				end
+	end
+	if #list &gt; BEND_LIMIT then
+		table.sort(list, function(a, b)
+			return bending[a].turn &lt; bending[b].turn
+		end)
+	end
+	for index = 1, math.min(#list, BEND_LIMIT) do
+		local part = list[index]
+		local bend = bending[part]
+		bend.looked = clock
+		local origin, pose: any = part.CFrame:Inverse(), {}
+		for _, bone in bend.bones do
+			for _, value in place(origin * bone.TransformedWorldCFrame) do
+				table.insert(pose, value)
 			end
-			local key = table.concat(pose, ",")
-			if key ~= bend.last then
-				bend.last, bend.pose = key, pose
-				to[tostring(world[part].id)] = pose
-				any = true
-			end
+		end
+		local key = table.concat(pose, ",")
+		if key ~= bend.last then
+			bend.last, bend.pose = key, pose
+			to[tostring(world[part].id)] = pose
+			any = true
 		end
 	end
 	if any then
@@ -4109,7 +4389,7 @@ local function sampleSigns()
 		if sign.best &gt; 0 and (flat or height &lt; sign.best * 1.5 or sign.best &gt; 200) then
 			continue
 		end
-		if sign.best == 0 and camera and (part.Position - camera.CFrame.Position).Magnitude &gt; SIGN_RANGE then
+		if sign.best == 0 and camera and (part.Position - camera.CFrame.Position).Magnitude &gt; math.max(SIGN_RANGE, part.Size.Magnitude * 6) then -- a huge one can be read from far
 			continue
 		end
 		savePart(part, true)
@@ -4456,8 +4736,10 @@ do
 	end
 end
 
--- The ground, in square tiles at fixed places: fine ones close by, coarse ones far away. Each is looked at once, a few points a
--- frame, so a tile is the same in every replay of a game. The one the player stands on is looked at again, in case the game digs.
+-- The ground, in square tiles at fixed places: fine ones close by, coarse ones far away. Each is read a few points a
+-- frame. Roblox doesn't say when a game digs or fills, so they are looked at again: every other
+-- point of a tile, other ones each time, and all of it once one of those is not where it was. Those near the player often, those where
+-- something just changed most often. Only the top of the ground is kept, so a tunnel or an overhang doesn't show.
 local groundList: (list: { any }) -&gt; ()
 local sampleGround: () -&gt; ()
 do
@@ -4502,9 +4784,11 @@ do
 	top.IgnoreWater, dry.IgnoreWater = false, true
 
 	local tiles: { [string]: any } = {}
+	local AGAIN = { 2.5, 12 } -- seconds until a tile is read again, by level. The coarsest is read once
+	local NEAR, NEAR_AGAIN, HOT_AGAIN, HOT = 40, 0.7, 0.4, 4 -- studs, seconds, seconds after a change, and for how long
 	local work: any, chooseAt, digAt = nil, 0, 0
 	local function begin(key: string, cell: number, x: number, z: number, high: number)
-		work = { key = key, cell = cell, x = x, z = z, high = high, h = table.create(POINTS ^ 2), w = table.create(POINTS ^ 2), m = {}, of = {}, at = 0, wet = false, some = false }
+		work = { key = key, cell = cell, x = x, z = z, high = high, h = table.create(POINTS ^ 2), w = table.create(POINTS ^ 2), m = {}, kinds = table.create(POINTS ^ 2), of = {}, at = 0, wet = false, some = false }
 	end
 	local function choose(eye: Vector3)
 		local best, bestFar, high = nil, math.huge, math.round(eye.Y / 1000) * 1000 + 1000
@@ -4529,12 +4813,9 @@ do
 			begin(table.unpack(best))
 			return
 		end
-		local now_ = os.clock()
-		if now_ - digAt &gt; 3 then
-			digAt = now_
-			local wide = LEVELS[1].cell * (POINTS - 1)
-			local a, b = eye.X // wide, eye.Z // wide
-			begin(`1 {a} {b}`, LEVELS[1].cell, a * wide, b * wide, high)
+		local at = os.clock()
+		if at - digAt &gt; 3 then
+			digAt = at
 			for key, tile in tiles do -- far behind the player
 				if tile.level &lt; 3 and (Vector3.new(tile.x, eye.Y, tile.z) - eye).Magnitude &gt; LEVELS[tile.level].reach * 2.5 then
 					tiles[key] = nil
@@ -4544,13 +4825,44 @@ do
 				end
 			end
 		end
+		local late, lateKey, lateTile = 1, nil :: string?, nil :: any
+		for key, tile in tiles do
+			local wait = AGAIN[tile.level]
+			if wait then
+				local wide = LEVELS[tile.level].cell * (POINTS - 1)
+				local far = math.max(tile.x - eye.X, eye.X - tile.x - wide, tile.z - eye.Z, eye.Z - tile.z - wide)
+				if far &lt;= LEVELS[tile.level].reach then
+					wait = if at &lt; tile.hot then HOT_AGAIN elseif tile.level == 1 and far &lt; NEAR then NEAR_AGAIN else wait
+					local over = (at - tile.read) / wait
+					if over &gt; late then
+						late, lateKey, lateTile = over, key, tile
+					end
+				end
+			end
+		end
+		if lateKey then
+			begin(lateKey, LEVELS[lateTile.level].cell, lateTile.x, lateTile.z, high)
+			lateTile.turn = (lateTile.turn or 0) + 1
+			work.old, work.at = lateTile, lateTile.turn % 2 + lateTile.turn // 2 % 2 * POINTS
+		end
+	end
+	local function heat(tile: any) -- a hole seldom stops at the edge of a tile
+		local wide = LEVELS[tile.level].cell * (POINTS - 1)
+		for _, other in tiles do
+			if other.level == tile.level and math.abs(other.x - tile.x) &lt;= wide and math.abs(other.z - tile.z) &lt;= wide then
+				if other ~= tile then
+					other.read = 0 -- now, so a pool doesn't fill half by half
+				end
+				other.hot, chooseAt = os.clock() + HOT, 0
+			end
+		end
 	end
 	local function finish()
 		local done = work
 		work = nil
 		local known = tiles[done.key]
 		if not done.some and not (known and known.info) then
-			tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z }
+			tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, read = os.clock(), hot = 0, h = done.h, w = done.w, kinds = done.kinds }
 			return
 		end
 		local terrain = workspace.Terrain
@@ -4581,11 +4893,16 @@ do
 			end
 			if set then
 				log({ t = now(), ["do"] = "world.change", id = known.info.id, set = set })
+				heat(known)
 			end
+			known.read, known.h, known.w, known.kinds = os.clock(), done.h, done.w, done.kinds
 			return
 		end
 		fresh.shape, fresh.id, fresh.t, fresh.cell, fresh.x, fresh.z = "ground", newId(), now(), done.cell, done.x, done.z
-		tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, info = fresh }
+		tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, read = os.clock(), hot = 0, h = done.h, w = done.w, kinds = done.kinds, info = fresh }
+		if known then -- there was nothing here before
+			heat(tiles[done.key])
+		end
 		table.insert(hub.batch.world, table.clone(fresh))
 	end
 	function sampleGround()
@@ -4604,7 +4921,7 @@ do
 		end
 		local down, fine = Vector3.new(0, -4000, 0), 16 / work.cell
 		repeat
-			local index = work.at
+			local index, old = work.at, work.old
 			local from = Vector3.new(work.x + index % POINTS * work.cell, work.high, work.z + index // POINTS * work.cell)
 			local hit = workspace:Raycast(from, down, top)
 			local wet = false
@@ -4612,7 +4929,27 @@ do
 				wet, work.wet, work.some = math.round(hit.Position.Y * 4), true, true
 				hit = workspace:Raycast(from, down, dry)
 			end
+			if old then
+				local height, kind = if hit then math.round(hit.Position.Y * fine) else false, if hit then hit.Material else false
+				if old.h[index + 1] ~= height or old.w[index + 1] ~= wet or old.kinds[index + 1] ~= kind then
+					begin(work.key, work.cell, work.x, work.z, work.high) -- it changed, so read all of it
+					return
+				end
+				work.at += 2
+				if work.at // POINTS &gt; index // POINTS then -- on to the next row but one
+					work.at = (index // POINTS + 2) * POINTS + old.turn % 2
+				end
+				if work.at &gt;= POINTS ^ 2 then
+					old.read, work = os.clock(), nil
+					if old.read &lt; old.hot then
+						chooseAt = 0
+					end
+					return
+				end
+				continue
+			end
 			work.w[index + 1] = wet
+			work.kinds[index + 1] = if hit then hit.Material else false
 			work.h[index + 1] = if hit then math.round(hit.Position.Y * fine) else false
 			local letter = 0
 			if hit then

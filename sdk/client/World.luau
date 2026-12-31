@@ -11,13 +11,14 @@ local newId, clean, place = Common.newId, Common.clean, Common.place
 local Shapes = require(script.Parent.Shapes)
 local wantMesh, builtMesh, bonesOf, wantScan = Shapes.wantMesh, Shapes.builtMesh, Shapes.bonesOf, Shapes.wantScan
 local Screen = require(script.Parent.Screen)
+local Reshaped = require(script.Parent.Reshaped)
 local uiIds, signs, signSpot, same, markUi = Screen.uiIds, Screen.signs, Screen.signSpot, Screen.same, Screen.markUi
 
 type Tracked = { id: number, limb: boolean, info: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, moved: number, rests: number?, loose: boolean?, spot: Vector3?, seen: CFrame?, tells: number? }
 local world: { [BasePart]: Tracked } = {}
 local order: { BasePart } = {}
 local moving: { [BasePart]: boolean } = {}
-local bending: { [BasePart]: { bones: { Bone }, last: string, pose: any } } = {} -- models with bones
+local bending: { [BasePart]: { bones: { Bone }, last: string, pose: any, looked: number?, turn: number? } } = {} -- models with bones
 local waiting: { BasePart } = {}
 local unseen: { BasePart } = {} -- parts that are hidden for now. They are saved once they show.
 
@@ -163,6 +164,7 @@ local function describe(part: BasePart): any
 		local content = part.MeshContent
 		if content.SourceType ~= Enum.ContentSourceType.Uri and content.SourceType ~= Enum.ContentSourceType.None then
 			info.mesh = builtMesh(part)
+			Reshaped.watch(part)
 			info.scan = wantScan(part, info.mesh, false)
 		else
 			info.mesh = wantMesh(assetId(part.MeshId))
@@ -767,29 +769,44 @@ local function sampleBodies()
 	end
 end
 
--- Models that bend: where each bone is, seen from its part.
+-- Models that bend: where each bone is, seen from its part. A game can have more of them close by than there is time for. Then one
+-- never seen before goes first, after that the closest ones, and one that had to wait moves up. Those out of view come last.
 local function sampleBends()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
-	local to, any, count = {}, false, 0
+	local look = if camera then camera.CFrame.LookVector else Vector3.zAxis
+	local to, any, clock = {}, false, os.clock()
+	local list: { any } = {}
 	for part, bend in bending do
-		if count >= BEND_LIMIT then
-			break
+		local away = part.Position - eye
+		local far = away.Magnitude
+		if far < BEND_RANGE and hiddenBy(part) < 0.98 then
+			bend.turn = if not bend.pose
+				then far - 1e6
+				else far * (if away:Dot(look) < -part.Size.Magnitude then 4 else 1) / (0.3 + clock - (bend.looked or 0))
+			table.insert(list, part)
 		end
-		if (part.Position - eye).Magnitude < BEND_RANGE and hiddenBy(part) < 0.98 then
-			count += 1
-			local origin, pose = part.CFrame:Inverse(), {}
-			for _, bone in bend.bones do
-				for _, value in place(origin * bone.TransformedWorldCFrame) do
-					table.insert(pose, value)
-				end
+	end
+	if #list > BEND_LIMIT then
+		table.sort(list, function(a, b)
+			return bending[a].turn < bending[b].turn
+		end)
+	end
+	for index = 1, math.min(#list, BEND_LIMIT) do
+		local part = list[index]
+		local bend = bending[part]
+		bend.looked = clock
+		local origin, pose: any = part.CFrame:Inverse(), {}
+		for _, bone in bend.bones do
+			for _, value in place(origin * bone.TransformedWorldCFrame) do
+				table.insert(pose, value)
 			end
-			local key = table.concat(pose, ",")
-			if key ~= bend.last then
-				bend.last, bend.pose = key, pose
-				to[tostring(world[part].id)] = pose
-				any = true
-			end
+		end
+		local key = table.concat(pose, ",")
+		if key ~= bend.last then
+			bend.last, bend.pose = key, pose
+			to[tostring(world[part].id)] = pose
+			any = true
 		end
 	end
 	if any then
@@ -814,7 +831,7 @@ local function sampleSigns()
 		if sign.best > 0 and (flat or height < sign.best * 1.5 or sign.best > 200) then
 			continue
 		end
-		if sign.best == 0 and camera and (part.Position - camera.CFrame.Position).Magnitude > SIGN_RANGE then
+		if sign.best == 0 and camera and (part.Position - camera.CFrame.Position).Magnitude > math.max(SIGN_RANGE, part.Size.Magnitude * 6) then -- a huge one can be read from far
 			continue
 		end
 		savePart(part, true)
