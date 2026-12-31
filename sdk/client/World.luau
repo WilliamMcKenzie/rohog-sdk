@@ -14,7 +14,9 @@ local Screen = require(script.Parent.Screen)
 local Reshaped = require(script.Parent.Reshaped)
 local uiIds, signs, signSpot, same, markUi = Screen.uiIds, Screen.signs, Screen.signSpot, Screen.same, Screen.markUi
 
-type Tracked = { id: number, limb: boolean, info: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, moved: number, rests: number?, loose: boolean?, spot: Vector3?, seen: CFrame?, tells: number? }
+-- look is what is said about the part apart from its place, size and color. A game has thousands of parts and far fewer looks, so equal
+-- parts share one. Only what most parts need is filled in at first: with more than eight things in it, a table takes twice the memory.
+type Tracked = { id: number, t: number, look: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, limb: boolean?, own: any?, moved: number?, rests: number?, loose: boolean?, seen: CFrame?, tells: number? }
 local world: { [BasePart]: Tracked } = {}
 local order: { BasePart } = {}
 local moving: { [BasePart]: boolean } = {}
@@ -96,7 +98,6 @@ end
 
 -- Pictures on the faces of a part. Most parts in a game share a few, so each is saved once.
 local skins: { [string]: number } = {}
-local allSkins: { any } = {}
 local function skinId(decal: any, bare: boolean?): (number?, string?)
 	local image = pictureId(decal.Texture)
 	if not image or decal.Transparency > 0.98 and not bare then
@@ -115,9 +116,14 @@ local function skinId(decal: any, bare: boolean?): (number?, string?)
 		skins[key] = newId()
 		skin.id = skins[key]
 		table.insert(hub.batch.skins, skin)
-		table.insert(allSkins, skin)
 	end
 	return skins[key], key
+end
+
+-- What was said about a skin, read back from its key.
+local function skinOf(key: string): any
+	local v = HttpService:JSONDecode(key)
+	return { id = skins[key], image = v[1], color = v[2], alpha = v[3], z = v[4], tile = v[5] or nil, offset = v[6] or nil }
 end
 
 -- How see-through a part is for this player. The camera hides the player's own body with a second number.
@@ -331,6 +337,20 @@ hub.describeView = function(frame: any): any
 	return view
 end
 
+-- Everything about a part as it is now, as in savePart.
+local looks: { [string]: any } = setmetatable({}, { __mode = "v" }) :: any
+local function infoOf(tracked: Tracked): any
+	local info = table.clone(tracked.look)
+	info.id, info.t, info.at = tracked.id, tracked.t, place(tracked.cframe)
+	info.size = { r2(tracked.size.X), r2(tracked.size.Y), r2(tracked.size.Z) }
+	info.color = if tracked.limb then nil else hex(tracked.color)
+	info.alpha = if tracked.alpha > 0.01 then r2(1 - tracked.alpha) else nil
+	for key, value in tracked.own or {} do
+		info[key] = value
+	end
+	return info
+end
+
 local function closeBy(at: Vector3): boolean
 	local camera = workspace.CurrentCamera
 	return camera ~= nil and (at - camera.CFrame.Position).Magnitude < 150
@@ -360,22 +380,25 @@ local function savePart(part: BasePart, always: boolean?)
 		info = { shape = "limb", limb = part.Name, body = bodies[owner] }
 	else
 		info = describePart(part)
-		info.color = hex(part.Color)
-	end
-	info.id, info.t = id, now()
-	info.at = place(part.CFrame)
-	info.size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) }
-	local clear = hiddenBy(part)
-	if clear > 0.01 then
-		info.alpha = r2(1 - clear)
 	end
 	local character = player.Character
 	if character and part:IsDescendantOf(character) then
 		info.me = true
 	end
-	table.insert(hub.batch.world, info)
-	world[part] =
-		{ id = id, limb = limb, info = info, cframe = part.CFrame, size = part.Size, color = part.Color, alpha = clear, moved = 0, spot = part.Position }
+	local own = if info.fade then { fade = info.fade } else nil
+	info.fade = nil
+	local key = HttpService:JSONEncode(info)
+	local look = looks[key] or info
+	looks[key] = look
+	local tracked: Tracked = { id = id, t = now(), look = look, cframe = part.CFrame, size = part.Size, color = part.Color, alpha = hiddenBy(part) }
+	if limb then
+		tracked.limb = true
+	end
+	if own then
+		tracked.own = own
+	end
+	world[part] = tracked
+	table.insert(hub.batch.world, infoOf(tracked))
 	table.insert(order, part)
 	if not limb then
 		told.listen(part)
@@ -389,7 +412,7 @@ local function savePart(part: BasePart, always: boolean?)
 	end
 	if limb then
 		limbs[part] = { id = id, owner = owner :: Instance, up = nil, pivot = Vector3.zero, out = Vector3.zero, last = "" }
-	elseif info.me or info.fade or not part.Anchored or closeBy(part.Position) then
+	elseif info.me or own or not part.Anchored or closeBy(part.Position) then
 		-- What appears near the player often grows or drops into place, so it is watched for a moment.
 		moving[part] = true
 		world[part].moved = os.clock()
@@ -429,12 +452,6 @@ local function sampleLook(part: BasePart, tracked: Tracked): boolean
 		alpha = r2(1 - clear),
 		size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) },
 	}
-	for key, value in set :: any do
-		tracked.info[key] = value
-	end
-	if set.alpha == 1 then
-		tracked.info.alpha = nil
-	end
 	log({ t = now(), ["do"] = "world.change", id = tracked.id, set = set })
 	return true
 end
@@ -450,13 +467,13 @@ end
 local function scanWorld()
 	local began, away = os.clock(), nil :: any
 	local function note(part: BasePart, tracked: Tracked) -- where it is right now
-		tracked.cframe, tracked.spot, tracked.seen = part.CFrame, part.Position, part.CFrame
-		tracked.info.at = place(tracked.cframe)
+		tracked.cframe = part.CFrame
+		tracked.seen = tracked.cframe
 		away = away or {}
-		away[tostring(tracked.id)] = tracked.info.at
+		away[tostring(tracked.id)] = place(tracked.cframe)
 	end
 	local function checkPlace(part: BasePart, tracked: Tracked)
-		if tracked.spot == part.Position or moving[part] or tracked.limb or not hasMoved(tracked, part.CFrame) then
+		if tracked.cframe.Position == part.Position or moving[part] or tracked.limb or not hasMoved(tracked, part.CFrame) then
 			return
 		end
 		local close, jump = closeBy(part.Position), (part.Position - tracked.cframe.Position).Magnitude > 20
@@ -542,7 +559,9 @@ local function scanWorld()
 		if tracked then
 			checkPlace(part, tracked)
 			if not moving[part] and not tracked.limb then
-				tracked.tells = 0
+				if tracked.tells then
+					tracked.tells = nil
+				end
 				told.listen(part)
 			end
 		end
@@ -556,8 +575,13 @@ local function scanWorld()
 		if not part or os.clock() - began > SAVE_TIME then
 			break
 		end
+		waiting[told.waiting] = false :: any -- not nil: with holes at its start, Lua no longer knows where a list ends
 		told.waiting += 1
 		savePart(part)
+	end
+	if told.waiting > 1 and not waiting[told.waiting] then -- all done, so the list doesn't grow for as long as the game runs
+		table.clear(waiting)
+		told.waiting = 1
 	end
 	for _ = 1, math.min(PER_FRAME.unseen, #unseen) do
 		if told.unseen > #unseen then
@@ -650,21 +674,19 @@ local function sampleMoving(more: boolean?)
 			moved += 1
 			tracked.cframe = cframe
 			tracked.moved = os.clock()
-			tracked.spot = cframe.Position
 			tracked.rests = if index <= near then 20 else 2 -- it may go on after a pause, such as a player who stands still
-			tracked.info.at = place(cframe)
-			to[tostring(tracked.id)] = tracked.info.at
+			to[tostring(tracked.id)] = place(cframe)
 			any = true
-		elseif os.clock() - tracked.moved > 2 then
-			if os.clock() - tracked.moved > (tracked.rests or 2) then
+		elseif os.clock() - (tracked.moved or 0) > 2 then
+			if os.clock() - (tracked.moved or 0) > (tracked.rests or 2) then
 				moving[part] = nil
 			end
 		end
 		tracked.seen = cframe
-		if os.clock() - tracked.moved < 2 and sampleLook(part, tracked) then
+		if os.clock() - (tracked.moved or 0) < 2 and sampleLook(part, tracked) then
 			tracked.moved = os.clock()
 		end
-		if tracked.moved < told.before then -- it rested since the round before
+		if (tracked.moved or 0) < told.before then -- it rested since the round before
 			tracked.tells = 0
 			told.listen(part)
 		end
@@ -678,8 +700,8 @@ local function sampleMoving(more: boolean?)
 		local tracked = world[part]
 		if tracked and looks <= MOVING_LIMIT then
 			local fresh = strengths(decals)
-			if not same(tracked.info.fade, fresh) then
-				tracked.info.fade = fresh
+			if tracked.own and not same(tracked.own.fade, fresh) then
+				tracked.own.fade = fresh
 				fades = fades or {}
 				fades[tostring(tracked.id)] = fresh
 			end
@@ -710,7 +732,7 @@ local function findJoints()
 				if low.up ~= a or (low.pivot - pivot).Magnitude > 0.02 or (low.out - out).Magnitude > 0.02 then
 					low.up, low.pivot, low.out, low.last = a, pivot, out, ""
 					local joint = { r2(pivot.X), r2(pivot.Y), r2(pivot.Z), r2(out.X), r2(out.Y), r2(out.Z) }
-					world[b].info.up, world[b].info.joint = world[a].id, joint
+					world[b].own = { up = world[a].id, joint = joint }
 					log({ t = now(), ["do"] = "world.change", id = low.id, set = { up = world[a].id, joint = joint } })
 				end
 			end
@@ -755,7 +777,7 @@ local function sampleBodies()
 		end
 		if not value then
 			value = { r2(at.X), r2(at.Y), r2(at.Z), turned(at) }
-			world[part].info.at = place(at)
+			world[part].cframe = at
 		end
 		local key = table.concat(value, ",")
 		if key ~= limb.last then
@@ -854,7 +876,7 @@ end
 
 return {
 	world = world, order = order, bending = bending, waiting = waiting, unseen = unseen, told = told,
-	LIMBS = LIMBS, limbs = limbs, allSkins = allSkins, showsNothing = showsNothing, describe = describe, savePart = savePart,
+	LIMBS = LIMBS, limbs = limbs, skins = skins, skinOf = skinOf, infoOf = infoOf, showsNothing = showsNothing, describe = describe, savePart = savePart,
 	forgetPart = forgetPart, hasMoved = hasMoved, scanWorld = scanWorld, sampleMoving = sampleMoving, sampleBodies = sampleBodies, sampleBends = sampleBends,
 	sampleSigns = sampleSigns,
 }

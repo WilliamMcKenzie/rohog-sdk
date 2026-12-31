@@ -7,11 +7,12 @@ local HttpService = game:GetService("HttpService")
 local Common = require(script.Parent.Common)
 local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
 local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
+local RUSH = Common.RUSH
 local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
 
 -- Shapes go by a key made from their content, so every session and every player agrees on it.
 -- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
-type Shape = { content: any, part: BasePart?, data: buffer?, rank: number? }
+type Shape = { content: any, part: BasePart?, data: buffer?, rank: number?, id: string? }
 local shapes: { [string]: Shape } = {}
 local allUses: { any } = {}
 local function use(id: any, key: string)
@@ -35,7 +36,7 @@ end
 
 -- Models a game builds in code have no asset ID, so their shape is read once and saved.
 -- Copies share the same content, which is how they are told apart.
-local built: { [string]: { { content: any, id: string } } } = {}
+local built: { [string]: { { content: any, id: string, kept: boolean?, idle: boolean? } } } = {} -- kept: also shown in the UI
 local readQueue: { { id: string, content: any, rank: number } } = {}
 local function builtMesh(part: any): string
 	local ok, size = pcall(function()
@@ -45,11 +46,12 @@ local function builtMesh(part: any): string
 	built[shelf] = built[shelf] or {}
 	for _, one in built[shelf] do
 		if one.content == part.MeshContent then
+			one.kept, one.idle = one.kept or not part:IsDescendantOf(workspace), nil
 			return one.id
 		end
 	end
 	local id = "m" .. newId()
-	table.insert(built[shelf], { content = part.MeshContent, id = id })
+	table.insert(built[shelf], { content = part.MeshContent, id = id, kept = not part:IsDescendantOf(workspace) })
 	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
 	return id
 end
@@ -57,7 +59,7 @@ end
 -- Long reads are spread over frames.
 local sliceAt = 0
 local function breathe()
-	if os.clock() - sliceAt > 0.0015 then
+	if os.clock() - sliceAt > hub.slice then
 		task.wait()
 		sliceAt = os.clock()
 	end
@@ -297,8 +299,17 @@ local function scanShape(copy: BasePart): any
 	return { n = SCAN, depth = table.concat(out) }
 end
 
--- Names each new model, one at a time.
-task.spawn(function()
+-- Opening a model takes Roblox a frame or more, so in a rush several are opened at the same time.
+local HANDS = if RUSH then 6 else 1
+local function work(job: () -> ())
+	for _ = 1, HANDS do
+		task.spawn(job)
+	end
+end
+
+-- Names each new model, one a frame. In a rush, as many as fit in a few milliseconds.
+work(function()
+	local began = os.clock()
 	while true do
 		local first = 1
 		for index, one in readQueue do
@@ -315,10 +326,10 @@ task.spawn(function()
 				if not fine then
 					error(key, 0)
 				end
-				shapes[key] = { content = read.content, part = nil, rank = read.rank }
+				shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
 				use(read.id, key)
 				want(key, read.rank)
-				if read.rank < 6 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+				if read.rank < 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
 					askNow()
 				end
 			end)
@@ -330,29 +341,34 @@ task.spawn(function()
 			end
 			spare[read.id] = nil
 		end
-		task.wait(if read then 0 else 0.1)
+		if not RUSH or not read or os.clock() - began > hub.slice then
+			task.wait(if read then 0 else 0.1)
+			began = os.clock()
+		end
 	end
 end)
 
--- Sends the shapes the server asked for, slowly, in small slices.
+-- Sends the shapes the server asked for in small slices, slowly unless in a rush.
 local asked: { string } = {}
 remote.OnClientEvent:Connect(function(what: string, key: any)
 	if what == "send" and shapes[key] then
 		table.insert(asked, key)
 	end
 end)
-task.spawn(function()
+work(function()
+	local began = os.clock()
 	while true do
 		-- What matters most on screen goes first.
 		local first = 1
 		for index, other in asked do
-			if (shapes[other].rank or 50) < (shapes[asked[first]].rank or 50) then
+			local one, best = shapes[other], shapes[asked[first]]
+			if one and (not best or (one.rank or 50) < (best.rank or 50)) then
 				first = index
 			end
 		end
 		local key = table.remove(asked, first)
-		if key then
-			local shape = shapes[key]
+		local shape = if key then shapes[key] else nil
+		if key and shape then
 			local ok, problem = pcall(function()
 				local out: any
 				if shape.data then
@@ -379,7 +395,9 @@ task.spawn(function()
 					buffer.copy(slice, 0, data, (i - 1) * SLICE, length)
 					hub.sentBytes += length
 					remote:FireServer("shape", key, i, count, slice)
-					task.wait(SLICE_WAIT * length / SLICE)
+					if not RUSH then
+						task.wait(SLICE_WAIT * length / SLICE)
+					end
 				end
 			end)
 			if not ok then
@@ -387,10 +405,55 @@ task.spawn(function()
 				trouble("shape", problem)
 			end
 		end
-		task.wait(if key then 0 else 0.1)
+		if not RUSH or not key or os.clock() - began > hub.slice then
+			task.wait(if key then 0 else 0.1)
+			began = os.clock()
+		end
 	end
 end)
 
+-- A game can go on building models for as long as it runs. One that no part has used for two full pictures in a row is let go of,
+-- so Roblox can free it. used: the mesh of every part that is there now.
+local function forgetShapes(used: { [any]: boolean })
+	local gone: { [any]: boolean }, any = {}, false
+	for shelf, list in built do
+		for i = #list, 1, -1 do
+			local one = list[i]
+			if used[one.id] or one.kept or one.content.SourceType ~= Enum.ContentSourceType.Object then
+				one.idle = nil
+			elseif one.idle then
+				gone[one.id], any = true, true
+				scanIds[one.id] = nil
+				table.remove(list, i)
+			else
+				one.idle = true
+			end
+		end
+		if #list == 0 then
+			built[shelf] = nil
+		end
+	end
+	if not any then
+		return
+	end
+	for key, shape in shapes do
+		if shape.id and gone[shape.id] then
+			shapes[key] = nil
+		end
+	end
+	local kept = 0
+	for i = 1, #allUses do
+		local one = allUses[i]
+		if not gone[one[1]] then
+			kept += 1
+			allUses[kept] = one
+		end
+	end
+	for i = #allUses, kept + 1, -1 do
+		allUses[i] = nil
+	end
+end
+
 return {
-	shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
+	forgetShapes = forgetShapes, shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
 }

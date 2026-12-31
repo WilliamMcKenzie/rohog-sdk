@@ -27,7 +27,7 @@ local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Scree
 local Reshaped = require(script.Reshaped)
 local World = require(script.World)
 local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
-local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
+local limbs, skins, skinOf, infoOf, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.skins, World.skinOf, World.infoOf, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
 local sampleBends, sampleSigns = World.sampleBends, World.sampleSigns
 local Effects = require(script.Effects)
 local lamps, addLamp, forgetLamp, sampleLamps, effectList, forgetEffect, sampleEffects = Effects.lamps, Effects.addLamp, Effects.forgetLamp, Effects.sampleLamps, Effects.effectList, Effects.forgetEffect, Effects.sampleEffects
@@ -190,7 +190,17 @@ local function queueWorld()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
 	local list = {}
-	for index, object in workspace:GetDescendants() do
+	-- One by one down the tree. A list of everything in the game would take many MB at the moment a phone has the least to spare.
+	local stack, index = workspace:GetChildren(), 0
+	while #stack > 0 do
+		local object = table.remove(stack) :: Instance
+		if not object.Parent then
+			continue -- gone since
+		end
+		index += 1
+		for _, child in object:GetChildren() do
+			table.insert(stack, child)
+		end
 		if object:IsA("GuiBase2d") or object:IsA("UIBase") then
 			watchUi(object)
 		elseif object:IsA("Light") then
@@ -383,6 +393,13 @@ local function sendKey()
 	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
 	remote:FireServer("key")
 	Reshaped.again()
+	local used: { [any]: boolean } = {}
+	for _, tracked in world do
+		if tracked.look.mesh then
+			used[tracked.look.mesh] = true
+		end
+	end
+	Shapes.forgetShapes(used)
 	for _, limb in limbs do
 		limb.last = "" -- the next look at each body says everything again
 	end
@@ -410,7 +427,15 @@ local function sendKey()
 	end
 	start.screen = { math.round(screen.X), math.round(screen.Y) }
 	start.clock = r2(Lighting.ClockTime)
-	add({ start = start, uses = allUses, skins = allSkins })
+	add({ start = start, uses = allUses })
+	for key in table.clone(skins) do
+		table.insert(list, skinOf(key))
+		spread("skins")
+	end
+	if #list > 0 then
+		add({ skins = list })
+	end
+	list = {}
 	for _, info in table.clone(uiSent) do
 		table.insert(list, info)
 		spread("ui")
@@ -422,7 +447,7 @@ local function sendKey()
 	local parts = table.clone(order)
 	for _, part in parts do
 		if world[part] then
-			table.insert(list, world[part].info)
+			table.insert(list, infoOf(world[part]))
 			spread("world")
 		end
 	end
@@ -474,6 +499,9 @@ local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0
 RunService.PreAnimation:Connect(function(dt: number)
 	hub.frameAt = os.clock()
 	frames += 1
+	if Common.RUSH then
+		hub.slice = if dt < 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
+	end
 	if dt > 0.1 then
 		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
 	end

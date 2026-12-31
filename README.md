@@ -103,9 +103,15 @@ Event names keep their underscores. Names of players who are or were in the serv
 
 ## What it costs your game
 
-- **Requests:** at most about 90 a minute per server, out of the 500 Roblox allows. About 60 are for recordings and 30 for new models and pictures.
+- **Requests:** at most about 90 a minute per server, out of the 500 Roblox allows. About 60 are for recordings and 30 for new models and pictures. In a Studio test, models and pictures can take up to about 240 a minute.
 - **Memory on the server:** at most 8 MB per player. A longer recording is dropped.
 - **If Rohog can't be reached** when a server starts, nobody is recorded. It tries again every two minutes, or not at all in Studio.
+
+## The first replays can have gaps
+
+In live games, players' devices send models slowly, a little at a time, so it doesn't get in the way of the game. Rohog keeps each model once it has it. So when a game is new to Rohog, its models arrive slowly at first, and **the first replays can miss some**. The same can happen after an update that adds many models.
+
+In a Studio test, models are sent much faster, so a first replay from Studio can look more complete than the first ones from live servers.
 
 ## Recordings can be faked
 

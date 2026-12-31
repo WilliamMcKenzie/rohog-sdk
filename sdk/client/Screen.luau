@@ -536,7 +536,7 @@ local function watchUi(object: Instance)
 		end
 		uiLinks[object] = links
 		markUi(object)
-	elseif object:IsA("UIBase") then
+	elseif object:IsA("UIBase") and not uiLinks[object] then
 		local function mark()
 			local parent = object.Parent
 			if parent and uiIds[parent] then

@@ -31,7 +31,10 @@ local WORLD_LIMIT = setting("WorldLimit", 12000) -- most parts to save
 local MOVING_LIMIT = 100 -- most parts whose movement is noted in one frame
 local MESH_POINTS = 40000 -- largest code-built mesh to copy
 local SLICE = 24000 -- bytes per message when a shape is sent
-local SLICE_WAIT = 0.4 -- seconds between those messages, so a phone's connection stays free
+-- In Studio the maker of a game plays it for the first time and wants to see all of it at once, and nothing is sent over a phone's
+-- connection. So models are read and sent as fast as the frames allow.
+local RUSH = game:GetService("RunService"):IsStudio()
+local SLICE_WAIT = if RUSH then 0 else 0.4 -- seconds between those messages, so a phone's connection stays free
 local UI_BUDGET = 0.0015 -- seconds a frame for reading UI that changed
 -- A part tells when the game changes it. These rounds, a few parts each frame, catch what doesn't tell: what physics moves
 -- (loose), and now and then everything else.
@@ -73,6 +76,7 @@ end
 -- What more than one part of the recorder changes. rank is how much the thing being read matters (see want), frameAt when the
 -- frame being recorded began, cost the seconds this recorder took and sentBytes what the connection carried in the last second.
 local hub = {
+	slice = 0.0015, -- seconds a frame for reading models
 	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, sentBytes = 0,
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -> any)?, lit = nil :: any,
@@ -625,7 +629,7 @@ return {
 	ask = ask, hub = hub, remote = remote, gameEvent = gameEvent, player = player, playerGui = playerGui,
 	setting = setting, RECORD_WORLD = RECORD_WORLD, RECORD_LIGHTING = RECORD_LIGHTING, RECORD_EFFECTS = RECORD_EFFECTS, RECORD_SIGNS = RECORD_SIGNS, RECORD_UI = RECORD_UI,
 	RECORD_INPUT = RECORD_INPUT, RECORD_PLAYERS = RECORD_PLAYERS, RECORD_ERRORS = RECORD_ERRORS, WORLD_EVERY = WORLD_EVERY, BODY_EVERY = BODY_EVERY, SAMPLE = SAMPLE, WORLD_LIMIT = WORLD_LIMIT,
-	MOVING_LIMIT = MOVING_LIMIT, MESH_POINTS = MESH_POINTS, SLICE = SLICE, SLICE_WAIT = SLICE_WAIT, UI_BUDGET = UI_BUDGET, PER_FRAME = PER_FRAME,
+	MOVING_LIMIT = MOVING_LIMIT, MESH_POINTS = MESH_POINTS, SLICE = SLICE, SLICE_WAIT = SLICE_WAIT, RUSH = RUSH, UI_BUDGET = UI_BUDGET, PER_FRAME = PER_FRAME,
 	BODY_RANGE = BODY_RANGE, BEND_LIMIT = BEND_LIMIT, BEND_RANGE = BEND_RANGE, SIGN_RANGE = SIGN_RANGE, SCAN_HOME = SCAN_HOME, SAVE_TIME = SAVE_TIME,
 	facts = facts, KEY_EVERY = KEY_EVERY, started = started, now = now, exactly = exactly, r1 = r1,
 	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,

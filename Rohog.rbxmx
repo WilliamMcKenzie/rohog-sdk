@@ -19,7 +19,8 @@ local MAX_WAITING = 24000000 -- bytes held in memory while Rohog can't be reache
 local MAX_MESSAGE = 1000000
 local MAX_PLAYER = 8000000 -- bytes held for one player
 local MAX_SHAPE = 850000
-local AT_ONCE = 6 -- shapes one player sends at a time
+local RUSH = RunService:IsStudio() -- see Common: the first play in Studio should show everything
+local AT_ONCE = if RUSH then 40 else 6 -- shapes one player sends at a time
 local MESH_POINTS = 40000 -- largest mesh to read here
 local PICTURE_SIDE = 400 -- pictures are shrunk to this many pixels
 local READERS = 4 -- models and pictures fetched from Roblox at the same time
@@ -710,32 +711,6 @@ Players.PlayerRemoving:Connect(function(player: Player, reason: Enum.PlayerExitR
 	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left")
 end)
 
--- Roblox gives a closing server 30 seconds.
-game:BindToClose(function()
-	for player in table.clone(sessions) do
-		finish(player, if RunService:IsStudio() then "left" else "shutdown")
-	end
-	local limit = os.clock() + 25
-	while (#queue &gt; 0 or posting) and os.clock() &lt; limit do
-		if not post() then
-			task.wait(0.5)
-		end
-	end
-end)
-
-ready = connect()
-while not ready do
-	if RunService:IsStudio() then
-		return
-	end
-	task.wait(120)
-	ready = connect()
-end
-print("[Rohog] Connected to " .. ADDRESS)
-for player in table.clone(early) do
-	pick(player)
-end
-
 -- Models and pictures go together, as many as fit in one request: the length of the key, the key, the length of
 -- the data, the data. A Rohog that doesn't know that address yet gets them one by one.
 local together = true
@@ -757,46 +732,87 @@ local function single(item: { key: string, data: string }): any
 	), "application/json")
 end
 
+-- Sends one request of them. Gives back whether Rohog could be reached.
+local mailing = false
+local function mail(): boolean
+	mailing = true
+	local count, size, parts = 0, 0, {}
+	for _, item in outbox do
+		if count &gt; 0 and (not together or size + #item.data + 32 &gt; MAX_BODY) then
+			break
+		end
+		count += 1
+		size += #item.data + 32
+		table.insert(parts, string.pack("&lt;s1s4", item.key, item.data))
+	end
+	local answer = if together
+		then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
+		else single(outbox[1])
+	mailing = false
+	if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
+		together = false
+		return true -- one by one from now on
+	end
+	local refused = answer.StatusCode == 400 or answer.StatusCode == 413
+	if not (answer.Success or refused) then
+		return false
+	end
+	for i = 1, count do
+		local item = outbox[i]
+		outboxBytes -= #item.data
+		ranks[item.key] = nil
+		if refused then
+			known[item.key], queuedRead[item.key] = nil, nil -- another player can try again
+		end
+	end
+	outbox = table.move(outbox, count + 1, #outbox, 1, {})
+	for player in sessions do
+		assign(player)
+	end
+	return true
+end
+
+-- Roblox gives a closing server 30 seconds.
+game:BindToClose(function()
+	for player in table.clone(sessions) do
+		finish(player, if RunService:IsStudio() then "left" else "shutdown")
+	end
+	local limit = os.clock() + 25
+	while (#queue &gt; 0 or posting) and os.clock() &lt; limit do
+		if not post() then
+			task.wait(0.5)
+		end
+	end
+	-- Then the models that made it this far: a replay without them shows gaps until someone else plays.
+	while (#outbox &gt; 0 or mailing) and os.clock() &lt; limit do
+		if mailing then
+			task.wait(0.1)
+		elseif not mail() then
+			task.wait(0.5)
+		end
+	end
+end)
+
+ready = connect()
+while not ready do
+	if RunService:IsStudio() then
+		return
+	end
+	task.wait(120)
+	ready = connect()
+end
+print("[Rohog] Connected to " .. ADDRESS)
+for player in table.clone(early) do
+	pick(player)
+end
+
 task.spawn(function()
-	local rest = 2 -- at most one request every two seconds
+	local PAUSE = if RUSH then 0.25 else 2 -- at most one request every two seconds
+	local rest = PAUSE
 	while true do
 		task.wait(rest)
-		if #outbox == 0 then
-			continue
-		end
-		local count, size, parts = 0, 0, {}
-		for _, item in outbox do
-			if count &gt; 0 and (not together or size + #item.data + 32 &gt; MAX_BODY) then
-				break
-			end
-			count += 1
-			size += #item.data + 32
-			table.insert(parts, string.pack("&lt;s1s4", item.key, item.data))
-		end
-		local answer = if together
-			then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
-			else single(outbox[1])
-		if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
-			together = false
-			continue -- one by one from now on
-		end
-		local refused = answer.StatusCode == 400 or answer.StatusCode == 413
-		if answer.Success or refused then
-			for i = 1, count do
-				local item = outbox[i]
-				outboxBytes -= #item.data
-				ranks[item.key] = nil
-				if refused then
-					known[item.key], queuedRead[item.key] = nil, nil -- another player can try again
-				end
-			end
-			outbox = table.move(outbox, count + 1, #outbox, 1, {})
-			rest = 2
-			for player in sessions do
-				assign(player)
-			end
-		else
-			rest = math.min(rest * 2, 60) -- out of reach for now
+		if #outbox &gt; 0 and not mailing then
+			rest = if mail() then PAUSE else math.min(rest * 2, 60) -- out of reach for now
 		end
 	end
 end)
@@ -857,7 +873,7 @@ local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Scree
 local Reshaped = require(script.Reshaped)
 local World = require(script.World)
 local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
-local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
+local limbs, skins, skinOf, infoOf, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.skins, World.skinOf, World.infoOf, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
 local sampleBends, sampleSigns = World.sampleBends, World.sampleSigns
 local Effects = require(script.Effects)
 local lamps, addLamp, forgetLamp, sampleLamps, effectList, forgetEffect, sampleEffects = Effects.lamps, Effects.addLamp, Effects.forgetLamp, Effects.sampleLamps, Effects.effectList, Effects.forgetEffect, Effects.sampleEffects
@@ -1020,7 +1036,17 @@ local function queueWorld()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
 	local list = {}
-	for index, object in workspace:GetDescendants() do
+	-- One by one down the tree. A list of everything in the game would take many MB at the moment a phone has the least to spare.
+	local stack, index = workspace:GetChildren(), 0
+	while #stack &gt; 0 do
+		local object = table.remove(stack) :: Instance
+		if not object.Parent then
+			continue -- gone since
+		end
+		index += 1
+		for _, child in object:GetChildren() do
+			table.insert(stack, child)
+		end
 		if object:IsA("GuiBase2d") or object:IsA("UIBase") then
 			watchUi(object)
 		elseif object:IsA("Light") then
@@ -1213,6 +1239,13 @@ local function sendKey()
 	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
 	remote:FireServer("key")
 	Reshaped.again()
+	local used: { [any]: boolean } = {}
+	for _, tracked in world do
+		if tracked.look.mesh then
+			used[tracked.look.mesh] = true
+		end
+	end
+	Shapes.forgetShapes(used)
 	for _, limb in limbs do
 		limb.last = "" -- the next look at each body says everything again
 	end
@@ -1240,7 +1273,15 @@ local function sendKey()
 	end
 	start.screen = { math.round(screen.X), math.round(screen.Y) }
 	start.clock = r2(Lighting.ClockTime)
-	add({ start = start, uses = allUses, skins = allSkins })
+	add({ start = start, uses = allUses })
+	for key in table.clone(skins) do
+		table.insert(list, skinOf(key))
+		spread("skins")
+	end
+	if #list &gt; 0 then
+		add({ skins = list })
+	end
+	list = {}
 	for _, info in table.clone(uiSent) do
 		table.insert(list, info)
 		spread("ui")
@@ -1252,7 +1293,7 @@ local function sendKey()
 	local parts = table.clone(order)
 	for _, part in parts do
 		if world[part] then
-			table.insert(list, world[part].info)
+			table.insert(list, infoOf(world[part]))
 			spread("world")
 		end
 	end
@@ -1304,6 +1345,9 @@ local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0
 RunService.PreAnimation:Connect(function(dt: number)
 	hub.frameAt = os.clock()
 	frames += 1
+	if Common.RUSH then
+		hub.slice = if dt &lt; 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
+	end
 	if dt &gt; 0.1 then
 		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
 	end
@@ -1412,7 +1456,10 @@ local WORLD_LIMIT = setting("WorldLimit", 12000) -- most parts to save
 local MOVING_LIMIT = 100 -- most parts whose movement is noted in one frame
 local MESH_POINTS = 40000 -- largest code-built mesh to copy
 local SLICE = 24000 -- bytes per message when a shape is sent
-local SLICE_WAIT = 0.4 -- seconds between those messages, so a phone's connection stays free
+-- In Studio the maker of a game plays it for the first time and wants to see all of it at once, and nothing is sent over a phone's
+-- connection. So models are read and sent as fast as the frames allow.
+local RUSH = game:GetService("RunService"):IsStudio()
+local SLICE_WAIT = if RUSH then 0 else 0.4 -- seconds between those messages, so a phone's connection stays free
 local UI_BUDGET = 0.0015 -- seconds a frame for reading UI that changed
 -- A part tells when the game changes it. These rounds, a few parts each frame, catch what doesn't tell: what physics moves
 -- (loose), and now and then everything else.
@@ -1454,6 +1501,7 @@ end
 -- What more than one part of the recorder changes. rank is how much the thing being read matters (see want), frameAt when the
 -- frame being recorded began, cost the seconds this recorder took and sentBytes what the connection carried in the last second.
 local hub = {
+	slice = 0.0015, -- seconds a frame for reading models
 	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, sentBytes = 0,
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -&gt; any)?, lit = nil :: any,
@@ -2006,7 +2054,7 @@ return {
 	ask = ask, hub = hub, remote = remote, gameEvent = gameEvent, player = player, playerGui = playerGui,
 	setting = setting, RECORD_WORLD = RECORD_WORLD, RECORD_LIGHTING = RECORD_LIGHTING, RECORD_EFFECTS = RECORD_EFFECTS, RECORD_SIGNS = RECORD_SIGNS, RECORD_UI = RECORD_UI,
 	RECORD_INPUT = RECORD_INPUT, RECORD_PLAYERS = RECORD_PLAYERS, RECORD_ERRORS = RECORD_ERRORS, WORLD_EVERY = WORLD_EVERY, BODY_EVERY = BODY_EVERY, SAMPLE = SAMPLE, WORLD_LIMIT = WORLD_LIMIT,
-	MOVING_LIMIT = MOVING_LIMIT, MESH_POINTS = MESH_POINTS, SLICE = SLICE, SLICE_WAIT = SLICE_WAIT, UI_BUDGET = UI_BUDGET, PER_FRAME = PER_FRAME,
+	MOVING_LIMIT = MOVING_LIMIT, MESH_POINTS = MESH_POINTS, SLICE = SLICE, SLICE_WAIT = SLICE_WAIT, RUSH = RUSH, UI_BUDGET = UI_BUDGET, PER_FRAME = PER_FRAME,
 	BODY_RANGE = BODY_RANGE, BEND_LIMIT = BEND_LIMIT, BEND_RANGE = BEND_RANGE, SIGN_RANGE = SIGN_RANGE, SCAN_HOME = SCAN_HOME, SAVE_TIME = SAVE_TIME,
 	facts = facts, KEY_EVERY = KEY_EVERY, started = started, now = now, exactly = exactly, r1 = r1,
 	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,
@@ -2023,11 +2071,12 @@ local HttpService = game:GetService("HttpService")
 local Common = require(script.Parent.Common)
 local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
 local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
+local RUSH = Common.RUSH
 local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
 
 -- Shapes go by a key made from their content, so every session and every player agrees on it.
 -- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
-type Shape = { content: any, part: BasePart?, data: buffer?, rank: number? }
+type Shape = { content: any, part: BasePart?, data: buffer?, rank: number?, id: string? }
 local shapes: { [string]: Shape } = {}
 local allUses: { any } = {}
 local function use(id: any, key: string)
@@ -2051,7 +2100,7 @@ end
 
 -- Models a game builds in code have no asset ID, so their shape is read once and saved.
 -- Copies share the same content, which is how they are told apart.
-local built: { [string]: { { content: any, id: string } } } = {}
+local built: { [string]: { { content: any, id: string, kept: boolean?, idle: boolean? } } } = {} -- kept: also shown in the UI
 local readQueue: { { id: string, content: any, rank: number } } = {}
 local function builtMesh(part: any): string
 	local ok, size = pcall(function()
@@ -2061,11 +2110,12 @@ local function builtMesh(part: any): string
 	built[shelf] = built[shelf] or {}
 	for _, one in built[shelf] do
 		if one.content == part.MeshContent then
+			one.kept, one.idle = one.kept or not part:IsDescendantOf(workspace), nil
 			return one.id
 		end
 	end
 	local id = "m" .. newId()
-	table.insert(built[shelf], { content = part.MeshContent, id = id })
+	table.insert(built[shelf], { content = part.MeshContent, id = id, kept = not part:IsDescendantOf(workspace) })
 	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
 	return id
 end
@@ -2073,7 +2123,7 @@ end
 -- Long reads are spread over frames.
 local sliceAt = 0
 local function breathe()
-	if os.clock() - sliceAt &gt; 0.0015 then
+	if os.clock() - sliceAt &gt; hub.slice then
 		task.wait()
 		sliceAt = os.clock()
 	end
@@ -2313,8 +2363,17 @@ local function scanShape(copy: BasePart): any
 	return { n = SCAN, depth = table.concat(out) }
 end
 
--- Names each new model, one at a time.
-task.spawn(function()
+-- Opening a model takes Roblox a frame or more, so in a rush several are opened at the same time.
+local HANDS = if RUSH then 6 else 1
+local function work(job: () -&gt; ())
+	for _ = 1, HANDS do
+		task.spawn(job)
+	end
+end
+
+-- Names each new model, one a frame. In a rush, as many as fit in a few milliseconds.
+work(function()
+	local began = os.clock()
 	while true do
 		local first = 1
 		for index, one in readQueue do
@@ -2331,10 +2390,10 @@ task.spawn(function()
 				if not fine then
 					error(key, 0)
 				end
-				shapes[key] = { content = read.content, part = nil, rank = read.rank }
+				shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
 				use(read.id, key)
 				want(key, read.rank)
-				if read.rank &lt; 6 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+				if read.rank &lt; 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
 					askNow()
 				end
 			end)
@@ -2346,29 +2405,34 @@ task.spawn(function()
 			end
 			spare[read.id] = nil
 		end
-		task.wait(if read then 0 else 0.1)
+		if not RUSH or not read or os.clock() - began &gt; hub.slice then
+			task.wait(if read then 0 else 0.1)
+			began = os.clock()
+		end
 	end
 end)
 
--- Sends the shapes the server asked for, slowly, in small slices.
+-- Sends the shapes the server asked for in small slices, slowly unless in a rush.
 local asked: { string } = {}
 remote.OnClientEvent:Connect(function(what: string, key: any)
 	if what == "send" and shapes[key] then
 		table.insert(asked, key)
 	end
 end)
-task.spawn(function()
+work(function()
+	local began = os.clock()
 	while true do
 		-- What matters most on screen goes first.
 		local first = 1
 		for index, other in asked do
-			if (shapes[other].rank or 50) &lt; (shapes[asked[first]].rank or 50) then
+			local one, best = shapes[other], shapes[asked[first]]
+			if one and (not best or (one.rank or 50) &lt; (best.rank or 50)) then
 				first = index
 			end
 		end
 		local key = table.remove(asked, first)
-		if key then
-			local shape = shapes[key]
+		local shape = if key then shapes[key] else nil
+		if key and shape then
 			local ok, problem = pcall(function()
 				local out: any
 				if shape.data then
@@ -2395,7 +2459,9 @@ task.spawn(function()
 					buffer.copy(slice, 0, data, (i - 1) * SLICE, length)
 					hub.sentBytes += length
 					remote:FireServer("shape", key, i, count, slice)
-					task.wait(SLICE_WAIT * length / SLICE)
+					if not RUSH then
+						task.wait(SLICE_WAIT * length / SLICE)
+					end
 				end
 			end)
 			if not ok then
@@ -2403,12 +2469,57 @@ task.spawn(function()
 				trouble("shape", problem)
 			end
 		end
-		task.wait(if key then 0 else 0.1)
+		if not RUSH or not key or os.clock() - began &gt; hub.slice then
+			task.wait(if key then 0 else 0.1)
+			began = os.clock()
+		end
 	end
 end)
 
+-- A game can go on building models for as long as it runs. One that no part has used for two full pictures in a row is let go of,
+-- so Roblox can free it. used: the mesh of every part that is there now.
+local function forgetShapes(used: { [any]: boolean })
+	local gone: { [any]: boolean }, any = {}, false
+	for shelf, list in built do
+		for i = #list, 1, -1 do
+			local one = list[i]
+			if used[one.id] or one.kept or one.content.SourceType ~= Enum.ContentSourceType.Object then
+				one.idle = nil
+			elseif one.idle then
+				gone[one.id], any = true, true
+				scanIds[one.id] = nil
+				table.remove(list, i)
+			else
+				one.idle = true
+			end
+		end
+		if #list == 0 then
+			built[shelf] = nil
+		end
+	end
+	if not any then
+		return
+	end
+	for key, shape in shapes do
+		if shape.id and gone[shape.id] then
+			shapes[key] = nil
+		end
+	end
+	local kept = 0
+	for i = 1, #allUses do
+		local one = allUses[i]
+		if not gone[one[1]] then
+			kept += 1
+			allUses[kept] = one
+		end
+	end
+	for i = #allUses, kept + 1, -1 do
+		allUses[i] = nil
+	end
+end
+
 return {
-	shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
+	forgetShapes = forgetShapes, shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
 }
 </ProtectedString></Properties></Item><Item class="ModuleScript" referent="RScreen"><Properties><string name="Name">Screen</string><ProtectedString name="Source">--!strict
 -- The player's screen, labels and signs in the world, and what the player presses.
@@ -2948,7 +3059,7 @@ local function watchUi(object: Instance)
 		end
 		uiLinks[object] = links
 		markUi(object)
-	elseif object:IsA("UIBase") then
+	elseif object:IsA("UIBase") and not uiLinks[object] then
 		local function mark()
 			local parent = object.Parent
 			if parent and uiIds[parent] then
@@ -3572,7 +3683,9 @@ local Screen = require(script.Parent.Screen)
 local Reshaped = require(script.Parent.Reshaped)
 local uiIds, signs, signSpot, same, markUi = Screen.uiIds, Screen.signs, Screen.signSpot, Screen.same, Screen.markUi
 
-type Tracked = { id: number, limb: boolean, info: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, moved: number, rests: number?, loose: boolean?, spot: Vector3?, seen: CFrame?, tells: number? }
+-- look is what is said about the part apart from its place, size and color. A game has thousands of parts and far fewer looks, so equal
+-- parts share one. Only what most parts need is filled in at first: with more than eight things in it, a table takes twice the memory.
+type Tracked = { id: number, t: number, look: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, limb: boolean?, own: any?, moved: number?, rests: number?, loose: boolean?, seen: CFrame?, tells: number? }
 local world: { [BasePart]: Tracked } = {}
 local order: { BasePart } = {}
 local moving: { [BasePart]: boolean } = {}
@@ -3654,7 +3767,6 @@ end
 
 -- Pictures on the faces of a part. Most parts in a game share a few, so each is saved once.
 local skins: { [string]: number } = {}
-local allSkins: { any } = {}
 local function skinId(decal: any, bare: boolean?): (number?, string?)
 	local image = pictureId(decal.Texture)
 	if not image or decal.Transparency &gt; 0.98 and not bare then
@@ -3673,9 +3785,14 @@ local function skinId(decal: any, bare: boolean?): (number?, string?)
 		skins[key] = newId()
 		skin.id = skins[key]
 		table.insert(hub.batch.skins, skin)
-		table.insert(allSkins, skin)
 	end
 	return skins[key], key
+end
+
+-- What was said about a skin, read back from its key.
+local function skinOf(key: string): any
+	local v = HttpService:JSONDecode(key)
+	return { id = skins[key], image = v[1], color = v[2], alpha = v[3], z = v[4], tile = v[5] or nil, offset = v[6] or nil }
 end
 
 -- How see-through a part is for this player. The camera hides the player's own body with a second number.
@@ -3889,6 +4006,20 @@ hub.describeView = function(frame: any): any
 	return view
 end
 
+-- Everything about a part as it is now, as in savePart.
+local looks: { [string]: any } = setmetatable({}, { __mode = "v" }) :: any
+local function infoOf(tracked: Tracked): any
+	local info = table.clone(tracked.look)
+	info.id, info.t, info.at = tracked.id, tracked.t, place(tracked.cframe)
+	info.size = { r2(tracked.size.X), r2(tracked.size.Y), r2(tracked.size.Z) }
+	info.color = if tracked.limb then nil else hex(tracked.color)
+	info.alpha = if tracked.alpha &gt; 0.01 then r2(1 - tracked.alpha) else nil
+	for key, value in tracked.own or {} do
+		info[key] = value
+	end
+	return info
+end
+
 local function closeBy(at: Vector3): boolean
 	local camera = workspace.CurrentCamera
 	return camera ~= nil and (at - camera.CFrame.Position).Magnitude &lt; 150
@@ -3918,22 +4049,25 @@ local function savePart(part: BasePart, always: boolean?)
 		info = { shape = "limb", limb = part.Name, body = bodies[owner] }
 	else
 		info = describePart(part)
-		info.color = hex(part.Color)
-	end
-	info.id, info.t = id, now()
-	info.at = place(part.CFrame)
-	info.size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) }
-	local clear = hiddenBy(part)
-	if clear &gt; 0.01 then
-		info.alpha = r2(1 - clear)
 	end
 	local character = player.Character
 	if character and part:IsDescendantOf(character) then
 		info.me = true
 	end
-	table.insert(hub.batch.world, info)
-	world[part] =
-		{ id = id, limb = limb, info = info, cframe = part.CFrame, size = part.Size, color = part.Color, alpha = clear, moved = 0, spot = part.Position }
+	local own = if info.fade then { fade = info.fade } else nil
+	info.fade = nil
+	local key = HttpService:JSONEncode(info)
+	local look = looks[key] or info
+	looks[key] = look
+	local tracked: Tracked = { id = id, t = now(), look = look, cframe = part.CFrame, size = part.Size, color = part.Color, alpha = hiddenBy(part) }
+	if limb then
+		tracked.limb = true
+	end
+	if own then
+		tracked.own = own
+	end
+	world[part] = tracked
+	table.insert(hub.batch.world, infoOf(tracked))
 	table.insert(order, part)
 	if not limb then
 		told.listen(part)
@@ -3947,7 +4081,7 @@ local function savePart(part: BasePart, always: boolean?)
 	end
 	if limb then
 		limbs[part] = { id = id, owner = owner :: Instance, up = nil, pivot = Vector3.zero, out = Vector3.zero, last = "" }
-	elseif info.me or info.fade or not part.Anchored or closeBy(part.Position) then
+	elseif info.me or own or not part.Anchored or closeBy(part.Position) then
 		-- What appears near the player often grows or drops into place, so it is watched for a moment.
 		moving[part] = true
 		world[part].moved = os.clock()
@@ -3987,12 +4121,6 @@ local function sampleLook(part: BasePart, tracked: Tracked): boolean
 		alpha = r2(1 - clear),
 		size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) },
 	}
-	for key, value in set :: any do
-		tracked.info[key] = value
-	end
-	if set.alpha == 1 then
-		tracked.info.alpha = nil
-	end
 	log({ t = now(), ["do"] = "world.change", id = tracked.id, set = set })
 	return true
 end
@@ -4008,13 +4136,13 @@ end
 local function scanWorld()
 	local began, away = os.clock(), nil :: any
 	local function note(part: BasePart, tracked: Tracked) -- where it is right now
-		tracked.cframe, tracked.spot, tracked.seen = part.CFrame, part.Position, part.CFrame
-		tracked.info.at = place(tracked.cframe)
+		tracked.cframe = part.CFrame
+		tracked.seen = tracked.cframe
 		away = away or {}
-		away[tostring(tracked.id)] = tracked.info.at
+		away[tostring(tracked.id)] = place(tracked.cframe)
 	end
 	local function checkPlace(part: BasePart, tracked: Tracked)
-		if tracked.spot == part.Position or moving[part] or tracked.limb or not hasMoved(tracked, part.CFrame) then
+		if tracked.cframe.Position == part.Position or moving[part] or tracked.limb or not hasMoved(tracked, part.CFrame) then
 			return
 		end
 		local close, jump = closeBy(part.Position), (part.Position - tracked.cframe.Position).Magnitude &gt; 20
@@ -4100,7 +4228,9 @@ local function scanWorld()
 		if tracked then
 			checkPlace(part, tracked)
 			if not moving[part] and not tracked.limb then
-				tracked.tells = 0
+				if tracked.tells then
+					tracked.tells = nil
+				end
 				told.listen(part)
 			end
 		end
@@ -4114,8 +4244,13 @@ local function scanWorld()
 		if not part or os.clock() - began &gt; SAVE_TIME then
 			break
 		end
+		waiting[told.waiting] = false :: any -- not nil: with holes at its start, Lua no longer knows where a list ends
 		told.waiting += 1
 		savePart(part)
+	end
+	if told.waiting &gt; 1 and not waiting[told.waiting] then -- all done, so the list doesn't grow for as long as the game runs
+		table.clear(waiting)
+		told.waiting = 1
 	end
 	for _ = 1, math.min(PER_FRAME.unseen, #unseen) do
 		if told.unseen &gt; #unseen then
@@ -4208,21 +4343,19 @@ local function sampleMoving(more: boolean?)
 			moved += 1
 			tracked.cframe = cframe
 			tracked.moved = os.clock()
-			tracked.spot = cframe.Position
 			tracked.rests = if index &lt;= near then 20 else 2 -- it may go on after a pause, such as a player who stands still
-			tracked.info.at = place(cframe)
-			to[tostring(tracked.id)] = tracked.info.at
+			to[tostring(tracked.id)] = place(cframe)
 			any = true
-		elseif os.clock() - tracked.moved &gt; 2 then
-			if os.clock() - tracked.moved &gt; (tracked.rests or 2) then
+		elseif os.clock() - (tracked.moved or 0) &gt; 2 then
+			if os.clock() - (tracked.moved or 0) &gt; (tracked.rests or 2) then
 				moving[part] = nil
 			end
 		end
 		tracked.seen = cframe
-		if os.clock() - tracked.moved &lt; 2 and sampleLook(part, tracked) then
+		if os.clock() - (tracked.moved or 0) &lt; 2 and sampleLook(part, tracked) then
 			tracked.moved = os.clock()
 		end
-		if tracked.moved &lt; told.before then -- it rested since the round before
+		if (tracked.moved or 0) &lt; told.before then -- it rested since the round before
 			tracked.tells = 0
 			told.listen(part)
 		end
@@ -4236,8 +4369,8 @@ local function sampleMoving(more: boolean?)
 		local tracked = world[part]
 		if tracked and looks &lt;= MOVING_LIMIT then
 			local fresh = strengths(decals)
-			if not same(tracked.info.fade, fresh) then
-				tracked.info.fade = fresh
+			if tracked.own and not same(tracked.own.fade, fresh) then
+				tracked.own.fade = fresh
 				fades = fades or {}
 				fades[tostring(tracked.id)] = fresh
 			end
@@ -4268,7 +4401,7 @@ local function findJoints()
 				if low.up ~= a or (low.pivot - pivot).Magnitude &gt; 0.02 or (low.out - out).Magnitude &gt; 0.02 then
 					low.up, low.pivot, low.out, low.last = a, pivot, out, ""
 					local joint = { r2(pivot.X), r2(pivot.Y), r2(pivot.Z), r2(out.X), r2(out.Y), r2(out.Z) }
-					world[b].info.up, world[b].info.joint = world[a].id, joint
+					world[b].own = { up = world[a].id, joint = joint }
 					log({ t = now(), ["do"] = "world.change", id = low.id, set = { up = world[a].id, joint = joint } })
 				end
 			end
@@ -4313,7 +4446,7 @@ local function sampleBodies()
 		end
 		if not value then
 			value = { r2(at.X), r2(at.Y), r2(at.Z), turned(at) }
-			world[part].info.at = place(at)
+			world[part].cframe = at
 		end
 		local key = table.concat(value, ",")
 		if key ~= limb.last then
@@ -4412,7 +4545,7 @@ end
 
 return {
 	world = world, order = order, bending = bending, waiting = waiting, unseen = unseen, told = told,
-	LIMBS = LIMBS, limbs = limbs, allSkins = allSkins, showsNothing = showsNothing, describe = describe, savePart = savePart,
+	LIMBS = LIMBS, limbs = limbs, skins = skins, skinOf = skinOf, infoOf = infoOf, showsNothing = showsNothing, describe = describe, savePart = savePart,
 	forgetPart = forgetPart, hasMoved = hasMoved, scanWorld = scanWorld, sampleMoving = sampleMoving, sampleBodies = sampleBodies, sampleBends = sampleBends,
 	sampleSigns = sampleSigns,
 }

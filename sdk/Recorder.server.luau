@@ -19,7 +19,8 @@ local MAX_WAITING = 24000000 -- bytes held in memory while Rohog can't be reache
 local MAX_MESSAGE = 1000000
 local MAX_PLAYER = 8000000 -- bytes held for one player
 local MAX_SHAPE = 850000
-local AT_ONCE = 6 -- shapes one player sends at a time
+local RUSH = RunService:IsStudio() -- see Common: the first play in Studio should show everything
+local AT_ONCE = if RUSH then 40 else 6 -- shapes one player sends at a time
 local MESH_POINTS = 40000 -- largest mesh to read here
 local PICTURE_SIDE = 400 -- pictures are shrunk to this many pixels
 local READERS = 4 -- models and pictures fetched from Roblox at the same time
@@ -710,32 +711,6 @@ Players.PlayerRemoving:Connect(function(player: Player, reason: Enum.PlayerExitR
 	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left")
 end)
 
--- Roblox gives a closing server 30 seconds.
-game:BindToClose(function()
-	for player in table.clone(sessions) do
-		finish(player, if RunService:IsStudio() then "left" else "shutdown")
-	end
-	local limit = os.clock() + 25
-	while (#queue > 0 or posting) and os.clock() < limit do
-		if not post() then
-			task.wait(0.5)
-		end
-	end
-end)
-
-ready = connect()
-while not ready do
-	if RunService:IsStudio() then
-		return
-	end
-	task.wait(120)
-	ready = connect()
-end
-print("[Rohog] Connected to " .. ADDRESS)
-for player in table.clone(early) do
-	pick(player)
-end
-
 -- Models and pictures go together, as many as fit in one request: the length of the key, the key, the length of
 -- the data, the data. A Rohog that doesn't know that address yet gets them one by one.
 local together = true
@@ -757,46 +732,87 @@ local function single(item: { key: string, data: string }): any
 	), "application/json")
 end
 
+-- Sends one request of them. Gives back whether Rohog could be reached.
+local mailing = false
+local function mail(): boolean
+	mailing = true
+	local count, size, parts = 0, 0, {}
+	for _, item in outbox do
+		if count > 0 and (not together or size + #item.data + 32 > MAX_BODY) then
+			break
+		end
+		count += 1
+		size += #item.data + 32
+		table.insert(parts, string.pack("<s1s4", item.key, item.data))
+	end
+	local answer = if together
+		then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
+		else single(outbox[1])
+	mailing = false
+	if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
+		together = false
+		return true -- one by one from now on
+	end
+	local refused = answer.StatusCode == 400 or answer.StatusCode == 413
+	if not (answer.Success or refused) then
+		return false
+	end
+	for i = 1, count do
+		local item = outbox[i]
+		outboxBytes -= #item.data
+		ranks[item.key] = nil
+		if refused then
+			known[item.key], queuedRead[item.key] = nil, nil -- another player can try again
+		end
+	end
+	outbox = table.move(outbox, count + 1, #outbox, 1, {})
+	for player in sessions do
+		assign(player)
+	end
+	return true
+end
+
+-- Roblox gives a closing server 30 seconds.
+game:BindToClose(function()
+	for player in table.clone(sessions) do
+		finish(player, if RunService:IsStudio() then "left" else "shutdown")
+	end
+	local limit = os.clock() + 25
+	while (#queue > 0 or posting) and os.clock() < limit do
+		if not post() then
+			task.wait(0.5)
+		end
+	end
+	-- Then the models that made it this far: a replay without them shows gaps until someone else plays.
+	while (#outbox > 0 or mailing) and os.clock() < limit do
+		if mailing then
+			task.wait(0.1)
+		elseif not mail() then
+			task.wait(0.5)
+		end
+	end
+end)
+
+ready = connect()
+while not ready do
+	if RunService:IsStudio() then
+		return
+	end
+	task.wait(120)
+	ready = connect()
+end
+print("[Rohog] Connected to " .. ADDRESS)
+for player in table.clone(early) do
+	pick(player)
+end
+
 task.spawn(function()
-	local rest = 2 -- at most one request every two seconds
+	local PAUSE = if RUSH then 0.25 else 2 -- at most one request every two seconds
+	local rest = PAUSE
 	while true do
 		task.wait(rest)
-		if #outbox == 0 then
-			continue
-		end
-		local count, size, parts = 0, 0, {}
-		for _, item in outbox do
-			if count > 0 and (not together or size + #item.data + 32 > MAX_BODY) then
-				break
-			end
-			count += 1
-			size += #item.data + 32
-			table.insert(parts, string.pack("<s1s4", item.key, item.data))
-		end
-		local answer = if together
-			then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
-			else single(outbox[1])
-		if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
-			together = false
-			continue -- one by one from now on
-		end
-		local refused = answer.StatusCode == 400 or answer.StatusCode == 413
-		if answer.Success or refused then
-			for i = 1, count do
-				local item = outbox[i]
-				outboxBytes -= #item.data
-				ranks[item.key] = nil
-				if refused then
-					known[item.key], queuedRead[item.key] = nil, nil -- another player can try again
-				end
-			end
-			outbox = table.move(outbox, count + 1, #outbox, 1, {})
-			rest = 2
-			for player in sessions do
-				assign(player)
-			end
-		else
-			rest = math.min(rest * 2, 60) -- out of reach for now
+		if #outbox > 0 and not mailing then
+			rest = if mail() then PAUSE else math.min(rest * 2, 60) -- out of reach for now
 		end
 	end
 end)
