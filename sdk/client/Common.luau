@@ -75,9 +75,10 @@ local function newBatch(): Batch
 end
 -- What more than one part of the recorder changes. rank is how much the thing being read matters (see want), frameAt when the
 -- frame being recorded began, cost the seconds this recorder took and sentBytes what the connection carried in the last second.
+-- worked is like cost but never set back, and opening is how many models Roblox is opening for us right now.
 local hub = {
 	slice = 0.0015, -- seconds a frame for reading models
-	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, sentBytes = 0,
+	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, worked = 0, opening = 0, sentBytes = 0,
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -> any)?, lit = nil :: any,
 	timing = if root:GetAttribute("Timing") then {} else nil :: { [string]: { number } }?, -- see spent
@@ -530,6 +531,7 @@ end
 -- For tests: how often each job ran, its milliseconds in all, and its longest.
 local function spent(name: string, took: number)
 	hub.cost += took
+	hub.worked += took
 	if hub.timing then
 		local sum = hub.timing[name] or { 0, 0, 0 }
 		hub.timing[name] = { sum[1] + 1, sum[2] + took * 1000, math.max(sum[3], took * 1000) }

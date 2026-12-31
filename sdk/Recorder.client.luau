@@ -287,14 +287,11 @@ if RECORD_INPUT then
 	UserInputService.InputBegan:Connect(onBegan)
 	UserInputService.InputEnded:Connect(onEnded)
 end
-local menuOpen = false
 GuiService.MenuOpened:Connect(function()
-	menuOpen = true
-	log({ t = now(), ["do"] = "menu", open = true })
+	Screen.menu.turn(true)
 end)
 GuiService.MenuClosed:Connect(function()
-	menuOpen = false
-	log({ t = now(), ["do"] = "menu", open = false })
+	Screen.menu.turn(false)
 end)
 local function cleanData(data: any): any
 	if type(data) == "string" then
@@ -471,7 +468,7 @@ local function sendKey()
 	if next(bends) then
 		table.insert(extra, { t = t, ["do"] = "world.bend", to = bends })
 	end
-	table.insert(extra, { t = t, ["do"] = "menu", open = menuOpen })
+	table.insert(extra, Screen.menu.line(t))
 	for _, name in holding do
 		table.insert(extra, { t = t, ["do"] = "equip", name = name })
 	end
@@ -493,18 +490,27 @@ if RECORD_WORLD and Common.setting("RecordReshaped", true) then
 	Reshaped.start(world)
 end
 
-local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
+local frames, second, sample, cameraAt, worldAt, bodyAt, menuSent = 0, os.clock(), 0, 0, 0, 0, 0
+local workedBefore, longest: any = 0, nil
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
 -- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
-RunService.PreAnimation:Connect(function(dt: number)
+RunService.PreAnimation:Connect(function()
+	-- Its own dt is never more than 0.067, however long the game hung.
+	local dt = os.clock() - hub.frameAt
 	hub.frameAt = os.clock()
 	frames += 1
 	if Common.RUSH then
 		hub.slice = if dt < 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
 	end
 	if dt > 0.1 then
-		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
+		-- own: how much of it was this recorder's work. The longest is said again now and then, as only the end of a session is kept.
+		local froze = { t = now(), ["do"] = "freeze", ms = math.round(dt * 1000), own = math.round((hub.worked - workedBefore) * 1000) }
+		log(froze)
+		if dt > 0.5 and froze.t > 10 and not (longest and longest.ms > froze.ms) then
+			longest = { at = r1(froze.t), ms = froze.ms, own = froze.own, opening = hub.opening }
+		end
 	end
+	workedBefore = hub.worked
 	guard("world", scanWorld)
 	if RECORD_EFFECTS then
 		guard("effects", sampleEffects)
@@ -566,6 +572,9 @@ RunService.PreAnimation:Connect(function(dt: number)
 			if clock - lastFacts >= 5 then
 				lastFacts = clock
 				hub.batch.facts = table.clone(facts)
+				if longest then
+					log({ t = now(), ["do"] = "freeze.longest", at = longest.at, ms = longest.ms, own = longest.own, opening = longest.opening })
+				end
 				if hub.timing then
 					log({ t = now(), ["do"] = "timing", jobs = hub.timing })
 					hub.timing = {}
@@ -574,6 +583,10 @@ RunService.PreAnimation:Connect(function(dt: number)
 		end
 		hub.sentBytes = 0
 		frames, second, hub.cost = 0, clock, 0
+		task.spawn(send)
+	elseif Screen.menu.open and clock - menuSent >= 0.2 then
+		-- Someone in the menu may be about to leave, and what wasn't sent by then is lost.
+		menuSent = clock
 		task.spawn(send)
 	end
 end)

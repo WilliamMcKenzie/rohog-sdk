@@ -18,7 +18,7 @@ For each recorded player, until they leave:
 
 Models and pictures the game uses are also sent, once each, so replays can show them.
 
-It doesn't record sound, voice, or Roblox's own menus and chat window.
+It doesn't record sound, voice, or the chat window. Of Roblox's own menu it only saves when it was open and where the mouse or a tap was, so a replay can show how a player left.
 
 **How much is sent:** the game server holds each recording in memory and sends it when the player leaves. It sends at least the last 15 seconds, and usually up to about 80, because a replay has to start from a full picture and those are made once a minute. The Rohog server sets the length and the share of players to record. Average and lowest FPS, highest memory and the error count cover the whole session.
 

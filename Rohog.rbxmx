@@ -1133,14 +1133,11 @@ if RECORD_INPUT then
 	UserInputService.InputBegan:Connect(onBegan)
 	UserInputService.InputEnded:Connect(onEnded)
 end
-local menuOpen = false
 GuiService.MenuOpened:Connect(function()
-	menuOpen = true
-	log({ t = now(), ["do"] = "menu", open = true })
+	Screen.menu.turn(true)
 end)
 GuiService.MenuClosed:Connect(function()
-	menuOpen = false
-	log({ t = now(), ["do"] = "menu", open = false })
+	Screen.menu.turn(false)
 end)
 local function cleanData(data: any): any
 	if type(data) == "string" then
@@ -1317,7 +1314,7 @@ local function sendKey()
 	if next(bends) then
 		table.insert(extra, { t = t, ["do"] = "world.bend", to = bends })
 	end
-	table.insert(extra, { t = t, ["do"] = "menu", open = menuOpen })
+	table.insert(extra, Screen.menu.line(t))
 	for _, name in holding do
 		table.insert(extra, { t = t, ["do"] = "equip", name = name })
 	end
@@ -1339,18 +1336,27 @@ if RECORD_WORLD and Common.setting("RecordReshaped", true) then
 	Reshaped.start(world)
 end
 
-local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
+local frames, second, sample, cameraAt, worldAt, bodyAt, menuSent = 0, os.clock(), 0, 0, 0, 0, 0
+local workedBefore, longest: any = 0, nil
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
 -- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
-RunService.PreAnimation:Connect(function(dt: number)
+RunService.PreAnimation:Connect(function()
+	-- Its own dt is never more than 0.067, however long the game hung.
+	local dt = os.clock() - hub.frameAt
 	hub.frameAt = os.clock()
 	frames += 1
 	if Common.RUSH then
 		hub.slice = if dt &lt; 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
 	end
 	if dt &gt; 0.1 then
-		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
+		-- own: how much of it was this recorder's work. The longest is said again now and then, as only the end of a session is kept.
+		local froze = { t = now(), ["do"] = "freeze", ms = math.round(dt * 1000), own = math.round((hub.worked - workedBefore) * 1000) }
+		log(froze)
+		if dt &gt; 0.5 and froze.t &gt; 10 and not (longest and longest.ms &gt; froze.ms) then
+			longest = { at = r1(froze.t), ms = froze.ms, own = froze.own, opening = hub.opening }
+		end
 	end
+	workedBefore = hub.worked
 	guard("world", scanWorld)
 	if RECORD_EFFECTS then
 		guard("effects", sampleEffects)
@@ -1412,6 +1418,9 @@ RunService.PreAnimation:Connect(function(dt: number)
 			if clock - lastFacts &gt;= 5 then
 				lastFacts = clock
 				hub.batch.facts = table.clone(facts)
+				if longest then
+					log({ t = now(), ["do"] = "freeze.longest", at = longest.at, ms = longest.ms, own = longest.own, opening = longest.opening })
+				end
 				if hub.timing then
 					log({ t = now(), ["do"] = "timing", jobs = hub.timing })
 					hub.timing = {}
@@ -1420,6 +1429,10 @@ RunService.PreAnimation:Connect(function(dt: number)
 		end
 		hub.sentBytes = 0
 		frames, second, hub.cost = 0, clock, 0
+		task.spawn(send)
+	elseif Screen.menu.open and clock - menuSent &gt;= 0.2 then
+		-- Someone in the menu may be about to leave, and what wasn't sent by then is lost.
+		menuSent = clock
 		task.spawn(send)
 	end
 end)
@@ -1500,9 +1513,10 @@ local function newBatch(): Batch
 end
 -- What more than one part of the recorder changes. rank is how much the thing being read matters (see want), frameAt when the
 -- frame being recorded began, cost the seconds this recorder took and sentBytes what the connection carried in the last second.
+-- worked is like cost but never set back, and opening is how many models Roblox is opening for us right now.
 local hub = {
 	slice = 0.0015, -- seconds a frame for reading models
-	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, sentBytes = 0,
+	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, worked = 0, opening = 0, sentBytes = 0,
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -&gt; any)?, lit = nil :: any,
 	timing = if root:GetAttribute("Timing") then {} else nil :: { [string]: { number } }?, -- see spent
@@ -1955,6 +1969,7 @@ end
 -- For tests: how often each job ran, its milliseconds in all, and its longest.
 local function spent(name: string, took: number)
 	hub.cost += took
+	hub.worked += took
 	if hub.timing then
 		local sum = hub.timing[name] or { 0, 0, 0 }
 		hub.timing[name] = { sum[1] + 1, sum[2] + took * 1000, math.max(sum[3], took * 1000) }
@@ -2130,10 +2145,15 @@ local function breathe()
 end
 
 local function openMesh(content: any): any
-	local mesh = if content.SourceType == Enum.ContentSourceType.Object
-		then content.Object
-		else AssetService:CreateEditableMeshAsync(content)
-	return mesh or error("no memory for this model")
+	if content.SourceType == Enum.ContentSourceType.Object then
+		return content.Object or error("this model is gone")
+	end
+	hub.opening += 1
+	local ok, mesh = pcall(function()
+		return AssetService:CreateEditableMeshAsync(content)
+	end)
+	hub.opening -= 1
+	return ok and mesh or error(if ok then "no memory for this model" else mesh, 0)
 end
 local function closeMesh(mesh: any, content: any)
 	if content.SourceType ~= Enum.ContentSourceType.Object then
@@ -2417,6 +2437,8 @@ local asked: { string } = {}
 remote.OnClientEvent:Connect(function(what: string, key: any)
 	if what == "send" and shapes[key] then
 		table.insert(asked, key)
+	elseif what == "send" then
+		remote:FireServer("shape", key, 0) -- gone from the game since. Without an answer the server would hold its place for two minutes
 	end
 end)
 work(function()
@@ -2620,7 +2642,7 @@ local function describeSign(layer: any): any
 		hidden = not layer.Enabled or part == nil,
 		flat = layer.ZIndexBehavior == Enum.ZIndexBehavior.Global,
 		top = layer.AlwaysOnTop,
-		far = layer.MaxDistance,
+		far = if layer.MaxDistance &lt; 1e6 then layer.MaxDistance else nil, -- without it there is no limit
 	}
 	if layer.LightInfluence &gt; 0 then
 		info.light = r2(layer.LightInfluence)
@@ -3183,6 +3205,27 @@ do
 end
 
 local onBegan, onEnded, sampleCursor, samplePresses, sampleMouse
+-- Roblox's own menu. No script can see into it or hears its clicks, but Roblox does tell when it opens and closes, and where
+-- the mouse is or the last tap was. The page draws the menu from that. On a phone it stays clear of the notch: area is the
+-- part of the screen it has, when that isn't all of it.
+local menu = { open = false, tap = "" }
+local function mouseSpot(): string
+	local at = UserInputService:GetMouseLocation()
+	return math.round(at.X + notch.X) .. "," .. math.round(at.Y + notch.Y)
+end
+function menu.line(t: number): any
+	local current, area = workspace.CurrentCamera, nil
+	if menu.open and current and UserInputService.TouchEnabled then
+		local size = current.ViewportSize
+		area = { math.round(notch.X), math.round(notch.Y), math.round(size.X), math.round(size.Y) }
+	end
+	return { t = t, ["do"] = "menu", open = menu.open, area = area }
+end
+function menu.turn(open: boolean)
+	menu.open = open
+	menu.tap = mouseSpot()
+	log(menu.line(now()))
+end
 do
 	local function topAt(x: number, y: number): number?
 		local ok, list = pcall(function()
@@ -3273,6 +3316,13 @@ do
 			if key ~= lastCursor then
 				lastCursor = key
 				log({ t = now(), ["do"] = "cursor", at = { x, y } })
+			end
+		elseif menu.open then
+			local spot = mouseSpot()
+			if spot ~= menu.tap then
+				menu.tap = spot
+				local x, y = string.match(spot, "(-?%d+),(-?%d+)")
+				log({ t = now(), ["do"] = "menu.tap", at = { tonumber(x), tonumber(y) } })
 			end
 		end
 	end
@@ -3408,7 +3458,7 @@ end
 return {
 	uiIds = uiIds, uiSent = uiSent, signs = signs, signSpot = signSpot, views = views, same = same,
 	wholeScreen = wholeScreen, markUi = markUi, forgetUi = forgetUi, watchUi = watchUi, lookAtUi = lookAtUi, readUi = readUi, onEnded = onEnded,
-	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor,
+	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor, menu = menu,
 }
 </ProtectedString></Properties></Item><Item class="ModuleScript" referent="RReshaped"><Properties><string name="Name">Reshaped</string><ProtectedString name="Source">--!strict
 -- Models a game reshapes while it runs, such as melting ice. A model that can't change is never looked at. One built in

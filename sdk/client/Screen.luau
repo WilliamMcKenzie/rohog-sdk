@@ -97,7 +97,7 @@ local function describeSign(layer: any): any
 		hidden = not layer.Enabled or part == nil,
 		flat = layer.ZIndexBehavior == Enum.ZIndexBehavior.Global,
 		top = layer.AlwaysOnTop,
-		far = layer.MaxDistance,
+		far = if layer.MaxDistance < 1e6 then layer.MaxDistance else nil, -- without it there is no limit
 	}
 	if layer.LightInfluence > 0 then
 		info.light = r2(layer.LightInfluence)
@@ -660,6 +660,27 @@ do
 end
 
 local onBegan, onEnded, sampleCursor, samplePresses, sampleMouse
+-- Roblox's own menu. No script can see into it or hears its clicks, but Roblox does tell when it opens and closes, and where
+-- the mouse is or the last tap was. The page draws the menu from that. On a phone it stays clear of the notch: area is the
+-- part of the screen it has, when that isn't all of it.
+local menu = { open = false, tap = "" }
+local function mouseSpot(): string
+	local at = UserInputService:GetMouseLocation()
+	return math.round(at.X + notch.X) .. "," .. math.round(at.Y + notch.Y)
+end
+function menu.line(t: number): any
+	local current, area = workspace.CurrentCamera, nil
+	if menu.open and current and UserInputService.TouchEnabled then
+		local size = current.ViewportSize
+		area = { math.round(notch.X), math.round(notch.Y), math.round(size.X), math.round(size.Y) }
+	end
+	return { t = t, ["do"] = "menu", open = menu.open, area = area }
+end
+function menu.turn(open: boolean)
+	menu.open = open
+	menu.tap = mouseSpot()
+	log(menu.line(now()))
+end
 do
 	local function topAt(x: number, y: number): number?
 		local ok, list = pcall(function()
@@ -750,6 +771,13 @@ do
 			if key ~= lastCursor then
 				lastCursor = key
 				log({ t = now(), ["do"] = "cursor", at = { x, y } })
+			end
+		elseif menu.open then
+			local spot = mouseSpot()
+			if spot ~= menu.tap then
+				menu.tap = spot
+				local x, y = string.match(spot, "(-?%d+),(-?%d+)")
+				log({ t = now(), ["do"] = "menu.tap", at = { tonumber(x), tonumber(y) } })
 			end
 		end
 	end
@@ -885,5 +913,5 @@ end
 return {
 	uiIds = uiIds, uiSent = uiSent, signs = signs, signSpot = signSpot, views = views, same = same,
 	wholeScreen = wholeScreen, markUi = markUi, forgetUi = forgetUi, watchUi = watchUi, lookAtUi = lookAtUi, readUi = readUi, onEnded = onEnded,
-	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor,
+	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor, menu = menu,
 }

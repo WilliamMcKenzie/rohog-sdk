@@ -66,10 +66,15 @@ local function breathe()
 end
 
 local function openMesh(content: any): any
-	local mesh = if content.SourceType == Enum.ContentSourceType.Object
-		then content.Object
-		else AssetService:CreateEditableMeshAsync(content)
-	return mesh or error("no memory for this model")
+	if content.SourceType == Enum.ContentSourceType.Object then
+		return content.Object or error("this model is gone")
+	end
+	hub.opening += 1
+	local ok, mesh = pcall(function()
+		return AssetService:CreateEditableMeshAsync(content)
+	end)
+	hub.opening -= 1
+	return ok and mesh or error(if ok then "no memory for this model" else mesh, 0)
 end
 local function closeMesh(mesh: any, content: any)
 	if content.SourceType ~= Enum.ContentSourceType.Object then
@@ -353,6 +358,8 @@ local asked: { string } = {}
 remote.OnClientEvent:Connect(function(what: string, key: any)
 	if what == "send" and shapes[key] then
 		table.insert(asked, key)
+	elseif what == "send" then
+		remote:FireServer("shape", key, 0) -- gone from the game since. Without an answer the server would hold its place for two minutes
 	end
 end)
 work(function()
