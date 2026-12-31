@@ -111,4 +111,4 @@ The recording is made on the player's device, so someone who tampers with their 
 
 ## License
 
-Not chosen yet.
+[MIT](LICENSE)
