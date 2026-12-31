@@ -1,0 +1,537 @@
+--!strict
+-- Rohog recorder, player side. Watches UI, presses, camera, world and FPS, and sends
+-- one small compressed batch a second to the server script next to it. It never changes the game.
+-- Only the end of a session is kept, so every so often it also sends the whole picture as it is now
+-- (a "key"), and the server throws away what came before. The work is split over the modules inside this script.
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
+
+for _, name in { "Common", "Shapes", "Screen", "World", "Effects" } do
+	script:WaitForChild(name)
+end
+local Common = require(script.Common)
+local ask, hub, remote, gameEvent, player, playerGui, RECORD_WORLD = Common.ask, Common.hub, Common.remote, Common.gameEvent, Common.player, Common.playerGui, Common.RECORD_WORLD
+local RECORD_LIGHTING, RECORD_EFFECTS, RECORD_UI, RECORD_INPUT, RECORD_PLAYERS, WORLD_EVERY, BODY_EVERY = Common.RECORD_LIGHTING, Common.RECORD_EFFECTS, Common.RECORD_UI, Common.RECORD_INPUT, Common.RECORD_PLAYERS, Common.WORLD_EVERY, Common.BODY_EVERY
+local SAMPLE, WORLD_LIMIT, facts, KEY_EVERY, now, exactly, r1 = Common.SAMPLE, Common.WORLD_LIMIT, Common.facts, Common.KEY_EVERY, Common.now, Common.exactly, Common.r1
+local r2, r3, newBatch, log, trouble, clean, place = Common.r2, Common.r3, Common.newBatch, Common.log, Common.trouble, Common.clean, Common.place
+local pack, spent = Common.pack, Common.spent
+local Shapes = require(script.Shapes)
+local allUses = Shapes.allUses
+local Screen = require(script.Screen)
+local uiIds, uiSent, views, markUi, forgetUi, watchUi, lookAtUi = Screen.uiIds, Screen.uiSent, Screen.views, Screen.markUi, Screen.forgetUi, Screen.watchUi, Screen.lookAtUi
+local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Screen.readUi, Screen.onBegan, Screen.onEnded, Screen.samplePresses, Screen.sampleMouse, Screen.sampleCursor
+local World = require(script.World)
+local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
+local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
+local sampleBends, sampleSigns = World.sampleBends, World.sampleSigns
+local Effects = require(script.Effects)
+local lamps, addLamp, forgetLamp, sampleLamps, effectList, forgetEffect, sampleEffects = Effects.lamps, Effects.addLamp, Effects.forgetLamp, Effects.sampleLamps, Effects.effectList, Effects.forgetEffect, Effects.sampleEffects
+local addEffect, groundList, sampleGround, describeLighting, sampleLighting = Effects.addEffect, Effects.groundList, Effects.sampleGround, Effects.describeLighting, Effects.sampleLighting
+
+local allFrames, allSeconds, lastFacts = 0, 0, 0
+
+local shots: { any } = {}
+local function sampleCamera()
+	local camera = workspace.CurrentCamera
+	if camera then
+		local row: any = place(camera.CFrame)
+		row[8] = r1(camera.FieldOfView)
+		local axis, angle = camera.CFrame:ToAxisAngle()
+		local s = math.sin(angle / 2)
+		for k, v in { axis.X * s, axis.Y * s, axis.Z * s, math.cos(angle / 2) } do
+			row[k + 3] = math.floor(v * 10000 + 0.5) / 10000
+		end
+		table.insert(row, 1, exactly())
+		table.insert(shots, row)
+	end
+end
+
+-- Keep only the camera samples needed to rebuild the path between them.
+local function flushCamera()
+	local count = #shots
+	if count == 0 then
+		return
+	end
+	local keep = { [1] = true, [count] = true }
+	local stack = { { 1, count } }
+	while #stack > 0 do
+		local range = table.remove(stack) :: any
+		local a, b = shots[range[1]], shots[range[2]]
+		local worst, at = 1, nil
+		for i = range[1] + 1, range[2] - 1 do
+			local row = shots[i]
+			local u = if b[1] > a[1] then (row[1] - a[1]) / (b[1] - a[1]) else 0
+			for k = 2, 9 do
+				local tolerance = if k <= 4 then 0.02 elseif k <= 8 then 0.0006 else 0.1
+				local off = math.abs(a[k] + (b[k] - a[k]) * u - row[k]) / tolerance
+				if off > worst then
+					worst, at = off, i
+				end
+			end
+		end
+		if at then
+			keep[at] = true
+			table.insert(stack, { range[1], at })
+			table.insert(stack, { at, range[2] })
+		end
+	end
+	for i, row in shots do
+		if keep[i] then
+			table.insert(hub.batch.camera, row)
+		end
+	end
+	shots = {}
+end
+
+local function fire(text: string)
+	local data = pack(text)
+	hub.sentBytes += buffer.len(data)
+	remote:FireServer("log", data)
+end
+
+-- Turning a batch into text and packing it takes a while when a lot happened, so that work is spread over frames.
+local sending = false
+local function send()
+	local PIECE = 120 -- parts of the world in one line
+	local HANDFUL = 60000 -- letters packed at once
+	if sending then
+		return -- what is new waits in the next batch
+	end
+	sending = true
+	local began = os.clock()
+	flushCamera()
+	local current: any = hub.batch
+	hub.batch = newBatch()
+	local lines, letters = {}, 0
+	local function rest() -- waits for the next frame once this one has had a millisecond of it
+		if os.clock() - began > 0.001 then
+			spent("send", os.clock() - began)
+			task.wait()
+			began = os.clock()
+		end
+	end
+	local function off()
+		if #lines > 0 then
+			fire(table.concat(lines, "\n") .. "\n")
+			lines, letters = {}, 0
+			rest()
+		end
+	end
+	local function add(out: any)
+		local line = HttpService:JSONEncode(out)
+		table.insert(lines, line)
+		letters += #line
+		if letters > HANDFUL then
+			off()
+		end
+		rest()
+	end
+	local ok, problem = pcall(function()
+		if #current.uses > 0 or #current.skins > 0 then
+			add({ uses = current.uses, skins = current.skins })
+		end
+		for _, key in { "world", "ui", "log" } do
+			local all = current[key]
+			for first = 1, #all, PIECE do
+				add({ [key] = table.move(all, first, math.min(first + PIECE - 1, #all), 1, {}) })
+			end
+		end
+		if current.facts then
+			add({ facts = current.facts })
+		end
+		local out: any = {}
+		for _, key in { "stats", "camera" } do
+			if #current[key] > 0 then
+				out[key] = current[key]
+			end
+		end
+		if next(out) then
+			add(out)
+		end
+		off()
+	end)
+	spent("send", os.clock() - began)
+	sending = false
+	if not ok then
+		trouble("send", problem)
+	end
+	ask()
+end
+
+local function guard(name: string, action: (more: boolean?) -> (), more: boolean?)
+	local before = os.clock()
+	local ok, problem = pcall(action, more)
+	spent(name, os.clock() - before)
+	if not ok then
+		trouble(name, problem)
+	end
+end
+
+local function addPart(object: Instance)
+	if object:IsA("BasePart") then
+		if RECORD_WORLD then
+			table.insert(waiting, object)
+		end
+	elseif object:IsA("Light") then
+		addLamp(object)
+	elseif object:IsA("GuiBase2d") or object:IsA("UIBase") then
+		watchUi(object)
+	elseif RECORD_EFFECTS then
+		addEffect(object)
+	end
+end
+
+local function queueWorld()
+	local camera = workspace.CurrentCamera
+	local eye = if camera then camera.CFrame.Position else Vector3.zero
+	local list = {}
+	for index, object in workspace:GetDescendants() do
+		if object:IsA("GuiBase2d") or object:IsA("UIBase") then
+			watchUi(object)
+		elseif object:IsA("Light") then
+			addLamp(object)
+		elseif RECORD_WORLD and object:IsA("BasePart") and not LIMBS[object.Name] and showsNothing(object) then
+			table.insert(unseen, object)
+			told.listen(object)
+		elseif RECORD_WORLD and object:IsA("BasePart") then
+			local distance = (object.Position - eye).Magnitude
+			table.insert(list, { part = object, score = object.Size.Magnitude / (distance + 20) })
+		elseif RECORD_EFFECTS then
+			addEffect(object)
+		end
+		if index % 4000 == 0 then
+			task.wait()
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.score > b.score
+	end)
+	for index = 1, math.min(#list, WORLD_LIMIT) do
+		table.insert(waiting, list[index].part)
+	end
+end
+
+-- The screen reports 1 x 1 until the game window is ready.
+for _ = 1, 100 do
+	local early = workspace.CurrentCamera
+	if early and early.ViewportSize.X > 1 then
+		break
+	end
+	task.wait(0.03)
+end
+local camera = workspace.CurrentCamera
+local viewport = if camera then camera.ViewportSize else Vector2.new(1280, 720)
+local view = Screen.wholeScreen(viewport)
+local start: any = {
+	screen = { math.round(view.X), math.round(view.Y) },
+	device = if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then "touch" else "desktop",
+	clock = r2(Lighting.ClockTime),
+	every = r3(WORLD_EVERY), -- seconds between two places of something that moves
+	body = r3(BODY_EVERY), -- the same for players' bodies
+	errors = if Common.RECORD_ERRORS then true else nil, -- so a replay without any can say there were none
+	lighting = if RECORD_LIGHTING then describeLighting() else nil,
+}
+fire(HttpService:JSONEncode({ start = start }) .. "\n")
+
+local function changeView(object: Instance)
+	if object:IsA("BasePart") or object:IsA("Camera") then
+		local frame = object:FindFirstAncestorWhichIsA("ViewportFrame")
+		if frame then
+			views[frame] = nil
+			markUi(frame)
+		end
+	end
+end
+if RECORD_UI then
+	for _, object in playerGui:GetDescendants() do
+		watchUi(object)
+	end
+end
+playerGui.DescendantAdded:Connect(function(object)
+	watchUi(object)
+	changeView(object)
+end)
+playerGui.DescendantRemoving:Connect(function(object)
+	changeView(object)
+	local parent = object.Parent
+	forgetUi(object)
+	if parent and uiIds[parent] then
+		task.defer(markUi, parent)
+	end
+end)
+
+if RECORD_INPUT then
+	UserInputService.InputBegan:Connect(onBegan)
+	UserInputService.InputEnded:Connect(onEnded)
+end
+local menuOpen = false
+GuiService.MenuOpened:Connect(function()
+	menuOpen = true
+	log({ t = now(), ["do"] = "menu", open = true })
+end)
+GuiService.MenuClosed:Connect(function()
+	menuOpen = false
+	log({ t = now(), ["do"] = "menu", open = false })
+end)
+local function cleanData(data: any): any
+	if type(data) == "string" then
+		return clean(data)
+	elseif type(data) == "table" then
+		local copy: any = {}
+		for key, value in data do
+			copy[if type(key) == "string" then clean(key, "exact") else key] = cleanData(value)
+		end
+		return copy
+	end
+	return data
+end
+gameEvent.Event:Connect(function(name: string, data: any)
+	log({ t = now(), ["do"] = "event", name = clean(tostring(name), "exact"), data = cleanData(data) })
+end)
+
+-- Tools the player holds are part of the game, so they are kept and named.
+local holding: { [Instance]: string } = {}
+local function watchCharacter(character: Model)
+	table.clear(holding)
+	local function held(object: Instance)
+		if object:IsA("Tool") then
+			holding[object] = clean(object.Name)
+			log({ t = now(), ["do"] = "equip", name = clean(object.Name) })
+		end
+	end
+	for _, object in character:GetChildren() do
+		held(object)
+	end
+	character.ChildAdded:Connect(held)
+	character.ChildRemoved:Connect(function(object)
+		if object:IsA("Tool") then
+			holding[object] = nil
+			log({ t = now(), ["do"] = "unequip", name = clean(object.Name) })
+		end
+	end)
+end
+if RECORD_PLAYERS then
+	if player.Character then
+		watchCharacter(player.Character)
+	end
+	player.CharacterAdded:Connect(watchCharacter)
+end
+
+workspace.DescendantAdded:Connect(addPart)
+workspace.DescendantRemoving:Connect(function(object)
+	if object:IsA("BasePart") then
+		forgetPart(object)
+	elseif object:IsA("Light") then
+		forgetLamp(object)
+	elseif RECORD_EFFECTS and not object:IsA("GuiBase2d") then
+		forgetEffect(object)
+	elseif object:IsA("GuiBase2d") then
+		forgetUi(object)
+	end
+end)
+task.spawn(queueWorld)
+
+local screen = view
+local measuring = false
+-- The window changed size, or a phone was turned.
+local function changeScreen(size: Vector2)
+	if measuring then
+		return
+	end
+	measuring = true
+	viewport = size
+	task.spawn(function()
+		local ok, whole = pcall(Screen.wholeScreen, size)
+		measuring = false
+		if not ok then
+			trouble("screen", whole)
+		elseif whole ~= screen then
+			screen = whole
+			log({ t = now(), ["do"] = "screen", size = { math.round(screen.X), math.round(screen.Y) } })
+		end
+	end)
+end
+playerGui:GetPropertyChangedSignal("CurrentScreenOrientation"):Connect(function()
+	changeScreen(viewport)
+end)
+
+task.spawn(function()
+	while RECORD_WORLD do
+		guard("ground", sampleGround)
+		task.wait()
+	end
+end)
+
+-- The whole picture as it is now, a little per frame. Anything that changes meanwhile is in the
+-- normal batches too, and those say where things ended up, so nothing is lost.
+local function sendKey()
+	local KEY_PER_FRAME = 60
+	local KEY_SIZE = 90000 -- characters sent at once, before packing
+	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
+	remote:FireServer("key")
+	for _, limb in limbs do
+		limb.last = "" -- the next look at each body says everything again
+	end
+	local lines, size = {}, 0
+	local function add(out: any)
+		local line = HttpService:JSONEncode(out)
+		table.insert(lines, line)
+		size += #line
+	end
+	local function flush(all: boolean)
+		if #lines > 0 and (all or size > KEY_SIZE) then
+			fire(table.concat(lines, "\n") .. "\n")
+			lines, size = {}, 0
+			task.wait(KEY_WAIT)
+		end
+	end
+	local list: { any } = {}
+	local function spread(name: string)
+		if #list >= KEY_PER_FRAME then
+			add({ [name] = list })
+			list = {}
+			task.wait()
+			flush(false)
+		end
+	end
+	start.screen = { math.round(screen.X), math.round(screen.Y) }
+	start.clock = r2(Lighting.ClockTime)
+	add({ start = start, uses = allUses, skins = allSkins })
+	for _, info in table.clone(uiSent) do
+		table.insert(list, info)
+		spread("ui")
+	end
+	if #list > 0 then
+		add({ ui = list })
+	end
+	list = {}
+	local parts = table.clone(order)
+	for _, part in parts do
+		if world[part] then
+			table.insert(list, world[part].info)
+			spread("world")
+		end
+	end
+	for _, lamp in lamps do
+		table.insert(list, lamp.info)
+	end
+	effectList(list)
+	groundList(list)
+	if hub.lit then
+		table.insert(list, table.clone(hub.lit))
+	end
+	if #list > 0 then
+		add({ world = list })
+	end
+	local t, extra, bends = now(), {}, {}
+	for part, bend in bending do
+		if bend.pose and world[part] then
+			bends[tostring(world[part].id)] = bend.pose
+		end
+	end
+	if next(bends) then
+		table.insert(extra, { t = t, ["do"] = "world.bend", to = bends })
+	end
+	table.insert(extra, { t = t, ["do"] = "menu", open = menuOpen })
+	for _, name in holding do
+		table.insert(extra, { t = t, ["do"] = "equip", name = name })
+	end
+	add({ log = extra })
+	flush(true)
+	remote:FireServer("keyed")
+end
+task.spawn(function()
+	while true do
+		task.wait(KEY_EVERY)
+		local ok, problem = pcall(sendKey)
+		if not ok then
+			trouble("key", problem)
+		end
+	end
+end)
+
+local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
+-- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
+-- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
+RunService.PreAnimation:Connect(function(dt: number)
+	hub.frameAt = os.clock()
+	frames += 1
+	if dt > 0.1 then
+		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
+	end
+	guard("world", scanWorld)
+	if RECORD_EFFECTS then
+		guard("effects", sampleEffects)
+	end
+	local clock = os.clock()
+	-- Bodies are also looked at whenever other things are, and everything once more before it is sent: then what hangs on a body
+	-- fits it, and a recording that stops ends with everything at the same moment.
+	local leaving = clock - second >= 1
+	local others = leaving or clock - worldAt >= WORLD_EVERY
+	if leaving or clock - cameraAt >= 1 / 30 then
+		cameraAt = clock
+		guard("camera", sampleCamera)
+	end
+	if clock - sample >= SAMPLE then
+		sample = clock
+		guard("ui", lookAtUi)
+		guard("signs", sampleSigns)
+		if RECORD_INPUT then
+			guard("cursor", sampleCursor)
+			guard("presses", samplePresses)
+			guard("mouse", sampleMouse)
+		end
+		local current = workspace.CurrentCamera
+		if current and current.ViewportSize ~= viewport then
+			changeScreen(current.ViewportSize)
+		end
+	end
+	guard("uiRead", readUi)
+	if (others or clock - bodyAt >= BODY_EVERY) and RECORD_PLAYERS then
+		bodyAt = clock
+		guard("bodies", sampleBodies)
+	end
+	if others then
+		worldAt = clock
+		guard("moving", sampleMoving)
+		if RECORD_PLAYERS then
+			guard("bends", sampleBends)
+		end
+		if RECORD_LIGHTING then
+			guard("lamps", sampleLamps)
+			guard("lighting", sampleLighting)
+		end
+	elseif told.left > 0 and clock - worldAt < 0.1 then
+		guard("moving", sampleMoving, true)
+	end
+	if leaving then
+		table.insert(hub.batch.stats, {
+			now(),
+			math.round(frames / (clock - second)),
+			math.round(Stats:GetTotalMemoryUsageMb()),
+			r2(hub.cost * 1000 / math.max(frames, 1)),
+			hub.sentBytes,
+		})
+		if now() > 5 then -- joining always stutters
+			allFrames += frames
+			allSeconds += clock - second
+			facts.avgFps, facts.lowFps = r1(allFrames / allSeconds), math.min(facts.lowFps, math.round(frames / (clock - second)))
+			facts.memoryMb = math.max(facts.memoryMb, math.round(Stats:GetTotalMemoryUsageMb()))
+			if clock - lastFacts >= 5 then
+				lastFacts = clock
+				hub.batch.facts = table.clone(facts)
+				if hub.timing then
+					log({ t = now(), ["do"] = "timing", jobs = hub.timing })
+					hub.timing = {}
+				end
+			end
+		end
+		hub.sentBytes = 0
+		frames, second, hub.cost = 0, clock, 0
+		task.spawn(send)
+	end
+end)

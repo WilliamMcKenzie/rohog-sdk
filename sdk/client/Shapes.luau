@@ -1,0 +1,396 @@
+--!strict
+-- The shapes of models. Each is read or measured once per game, and only sent when the server asks for it.
+local AssetService = game:GetService("AssetService")
+local EncodingService = game:GetService("EncodingService")
+local HttpService = game:GetService("HttpService")
+
+local Common = require(script.Parent.Common)
+local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
+local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
+local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
+
+-- Shapes go by a key made from their content, so every session and every player agrees on it.
+-- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
+type Shape = { content: any, part: BasePart?, data: buffer?, rank: number? }
+local shapes: { [string]: Shape } = {}
+local allUses: { any } = {}
+local function use(id: any, key: string)
+	table.insert(hub.batch.uses, { id, key })
+	table.insert(allUses, { id, key })
+end
+local function hash(text: string): string
+	local raw = EncodingService:ComputeStringHash(text, Enum.HashAlgorithm.Sha256)
+	return (string.gsub(string.sub(raw, 1, 12), ".", function(c)
+		return string.format("%02x", string.byte(c))
+	end))
+end
+local meshSent: { [any]: number } = {}
+local function wantMesh(id: any): any
+	if id and id ~= "other" and hub.rank < (meshSent[id] or math.huge) / 4 then
+		meshSent[id] = hub.rank
+		want(id)
+	end
+	return id
+end
+
+-- Models a game builds in code have no asset ID, so their shape is read once and saved.
+-- Copies share the same content, which is how they are told apart.
+local built: { [string]: { { content: any, id: string } } } = {}
+local readQueue: { { id: string, content: any, rank: number } } = {}
+local function builtMesh(part: any): string
+	local ok, size = pcall(function()
+		return tostring(part.MeshSize)
+	end)
+	local shelf = if ok then size else ""
+	built[shelf] = built[shelf] or {}
+	for _, one in built[shelf] do
+		if one.content == part.MeshContent then
+			return one.id
+		end
+	end
+	local id = "m" .. newId()
+	table.insert(built[shelf], { content = part.MeshContent, id = id })
+	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
+	return id
+end
+
+-- Long reads are spread over frames.
+local sliceAt = 0
+local function breathe()
+	if os.clock() - sliceAt > 0.0015 then
+		task.wait()
+		sliceAt = os.clock()
+	end
+end
+
+local function openMesh(content: any): any
+	local mesh = if content.SourceType == Enum.ContentSourceType.Object
+		then content.Object
+		else AssetService:CreateEditableMeshAsync(content)
+	return mesh or error("no memory for this model")
+end
+local function closeMesh(mesh: any, content: any)
+	if content.SourceType ~= Enum.ContentSourceType.Object then
+		mesh:Destroy()
+	end
+end
+
+-- A short summary of a model: its counts, plus points and colours picked evenly from all over it.
+-- Enough to tell models apart without reading every point.
+local function meshKey(mesh: any): string
+	local PICKS = 64
+	local vertices, faces = mesh:GetVertices(), mesh:GetFaces()
+	if #vertices == 0 or #vertices > MESH_POINTS then
+		error("too many points")
+	end
+	local out: { any } = { #vertices, #faces, #mesh:GetBones() }
+	for i = 1, #vertices, math.max(1, #vertices // PICKS) do
+		local p = mesh:GetPosition(vertices[i])
+		for _, value in { p.X, p.Y, p.Z } do
+			table.insert(out, string.format("%d", math.floor(value * 1000 + 0.5)))
+		end
+	end
+	for i = 1, #faces, math.max(1, #faces // PICKS) do
+		local color = mesh:GetFaceColors(faces[i])[1]
+		table.insert(out, if color then hex(mesh:GetColor(color) or Color3.new(1, 1, 1)) else "-")
+	end
+	return "m" .. hash(table.concat(out, ","))
+end
+
+-- Reads many points, colors or corners of a model in one go. A Roblox that can't do that yet reads them one by one.
+local function readAll(mesh: any, ids: { number }, one: (id: number) -> any): ({ any }, { any }?)
+	if #ids == 0 then
+		return {}, nil
+	end
+	local ok, values, more = pcall(mesh.BatchGetValues, mesh, ids)
+	if ok and values then
+		return values, more
+	end
+	local out = {}
+	for i, id in ids do
+		out[i] = one(id)
+	end
+	return out, nil
+end
+local function readCorners(mesh: any, kind: string, faces: { number }, one: (face: number) -> any): { any }
+	local ok, corners = pcall(function()
+		return mesh:BatchGetFaceAttributes((Enum :: any).MeshAttribute[kind], faces)
+	end)
+	if ok and corners then
+		return corners
+	end
+	local out = {}
+	for i, face in faces do
+		out[i] = one(face)
+	end
+	return out
+end
+local function readMesh(mesh: any): any
+	sliceAt = os.clock()
+	local vertices = mesh:GetVertices()
+	local out: any = { points = {}, faces = {} }
+	local index, palette, colorAt, faceColors = {}, {}, {}, {}
+	local colorName: { [number]: string } = {}
+	local ids = mesh:GetColors()
+	local shades, alphas = readAll(mesh, ids, function(id)
+		return mesh:GetColor(id)
+	end)
+	for i, id in ids do
+		local alpha = (if alphas then alphas[i] else mesh:GetColorAlpha(id)) or 1
+		colorName[id] = hex(shades[i] or Color3.new(1, 1, 1)) .. if alpha < 0.995 then string.format("%02x", math.round(alpha * 255)) else ""
+	end
+	local function colorIndex(color: number?): number
+		local text = if color then colorName[color] or "#ffffff" else "#ffffff"
+		if not colorAt[text] then
+			table.insert(palette, text)
+			colorAt[text] = #palette - 1
+		end
+		return colorAt[text]
+	end
+	local places = readAll(mesh, vertices, function(id)
+		return mesh:GetPosition(id)
+	end)
+	for i, vertex in vertices do
+		index[vertex] = i - 1
+		local p = places[i]
+		table.insert(out.points, r3(p.X))
+		table.insert(out.points, r3(p.Y))
+		table.insert(out.points, r3(p.Z))
+		breathe()
+	end
+	local list = mesh:GetFaces()
+	local corners = readCorners(mesh, "Vertex", list, function(face)
+		return mesh:GetFaceVertices(face)
+	end)
+	local tints = readCorners(mesh, "Color", list, function(face)
+		return mesh:GetFaceColors(face)
+	end)
+	for at, around in corners do
+		local colors = tints[at] or {}
+		for i = 2, #around - 1 do
+			for _, corner in { 1, i, i + 1 } do
+				table.insert(out.faces, index[around[corner]])
+				table.insert(faceColors, colorIndex(colors[corner]))
+			end
+		end
+		breathe()
+	end
+	if #palette > 1 or palette[1] ~= "#ffffff" then
+		out.palette, out.faceColors = palette, faceColors
+	end
+	local bones = mesh:GetBones()
+	if #bones > 0 then
+		local order = {}
+		out.bones, out.joints, out.weights = {}, {}, {}
+		for i, bone in bones do
+			order[bone] = i - 1
+			table.insert(out.bones, { name = clean(mesh:GetBoneName(bone)), at = place(mesh:GetBoneCFrame(bone)) })
+		end
+		for _, vertex in vertices do
+			local joints, weights = mesh:GetVertexBones(vertex), mesh:GetVertexBoneWeights(vertex)
+			for k = 1, 4 do
+				table.insert(out.joints, if joints[k] then order[joints[k]] or 0 else 0)
+				table.insert(out.weights, if joints[k] then r2(weights[k] or 0) else 0)
+			end
+			breathe()
+		end
+	end
+	return out
+end
+
+-- Many models can't be read, so their shape is measured: rays from six sides, once per model,
+-- against a hidden copy. Every ray gives a depth, and the replay rebuilds a solid from them.
+local SCAN = 20 -- rays along each edge
+local scanIds: { [string]: number } = {}
+local AXES = { { "X", "Y", "Z" }, { "Y", "X", "Z" }, { "Z", "X", "Y" } }
+
+local function bonesOf(part: Instance): { Bone }
+	local list: { Bone } = {}
+	for _, object in part:GetDescendants() do
+		if object:IsA("Bone") then
+			table.insert(list, object)
+		end
+	end
+	return list
+end
+
+-- With `soon` false, the measuring waits until reading the real shape has failed.
+local spare: { [string]: () -> () } = {}
+local function wantScan(part: any, mesh: string?, soon: boolean): number?
+	local s = part.Size
+	local key = mesh or string.format("%s %.1f %.1f %.1f", part.Name, s.X, s.Y, s.Z)
+	if not scanIds[key] then
+		scanIds[key] = newId()
+		local rank = hub.rank
+		local function ask()
+			-- Models without an ID can change when the game is updated, so the version is part of the key.
+			local own = if mesh and string.sub(mesh, 1, 1) ~= "m"
+				then mesh
+				else string.format("%d %s %.3f %.3f %.3f", game.PlaceVersion, part.Name, s.X, s.Y, s.Z)
+			local shape = "s" .. hash(own)
+			shapes[shape] = { content = nil, part = part }
+			use(scanIds[key], shape)
+			-- The server only asks for this if it can't read the real shape itself.
+			want(if own == mesh then shape .. "|" .. mesh else shape, rank)
+		end
+		if soon then
+			ask()
+		else
+			spare[key] = ask
+		end
+	end
+	return scanIds[key]
+end
+
+local function scanShape(copy: BasePart): any
+	-- The copy gets exact collisions, whatever the game chose. Works for meshes built in code too.
+	if copy:IsA("MeshPart") and copy.CollisionFidelity ~= Enum.CollisionFidelity.PreciseConvexDecomposition then
+		local ok, exact = pcall(function()
+			return AssetService:CreateMeshPartAsync(copy.MeshContent, {
+				CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+			})
+		end)
+		if ok then
+			exact.Size = copy.Size
+			copy:Destroy()
+			copy = exact
+		end
+	end
+	if (copy :: any).CollisionFidelity == Enum.CollisionFidelity.Box then
+		copy:Destroy()
+		error("a plain box")
+	end
+	local room = Instance.new("WorldModel")
+	room.Name, copy.Transparency = "RohogScan", 1
+	copy.Anchored, copy.CanQuery, copy.CanCollide, copy.CFrame = true, true, true, CFrame.identity
+	copy.Parent = room
+	room.Parent = SCAN_HOME
+	local size, out, hits, began = copy.Size, table.create(SCAN * SCAN * 6), 0, os.clock()
+	for _, axis in AXES do
+		for _, side in { -1, 1 } do
+			for row = 0, SCAN - 1 do
+				if os.clock() - began > 0.001 then
+					task.wait()
+					began = os.clock()
+				end
+				for column = 0, SCAN - 1 do
+					local at: any, way: any = { X = 0, Y = 0, Z = 0 }, { X = 0, Y = 0, Z = 0 }
+					local depth = (size :: any)[axis[1]]
+					at[axis[1]], way[axis[1]] = side * (depth / 2 + 0.05), -side * (depth + 0.1)
+					at[axis[2]] = ((row + 0.5) / SCAN - 0.5) * (size :: any)[axis[2]]
+					at[axis[3]] = ((column + 0.5) / SCAN - 0.5) * (size :: any)[axis[3]]
+					local hit = room:Raycast(Vector3.new(at.X, at.Y, at.Z), Vector3.new(way.X, way.Y, way.Z))
+					local value = 4095 -- nothing there
+					if hit then
+						hits += 1
+						value = math.clamp(math.round((hit.Distance - 0.05) / depth * 4000), 0, 4000)
+					end
+					table.insert(out, string.char(48 + value // 64, 48 + value % 64))
+				end
+			end
+		end
+	end
+	room:Destroy()
+	if hits == 0 then
+		error("nothing to measure")
+	end
+	return { n = SCAN, depth = table.concat(out) }
+end
+
+-- Names each new model, one at a time.
+task.spawn(function()
+	while true do
+		local first = 1
+		for index, one in readQueue do
+			if one.rank < readQueue[first].rank then
+				first = index
+			end
+		end
+		local read = table.remove(readQueue, first)
+		if read then
+			local ok, problem = pcall(function()
+				local mesh = openMesh(read.content)
+				local fine, key = pcall(meshKey, mesh)
+				closeMesh(mesh, read.content)
+				if not fine then
+					error(key, 0)
+				end
+				shapes[key] = { content = read.content, part = nil, rank = read.rank }
+				use(read.id, key)
+				want(key, read.rank)
+				if read.rank < 6 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+					askNow()
+				end
+			end)
+			if not ok then
+				if spare[read.id] then
+					spare[read.id]()
+				end
+				trouble("model", problem)
+			end
+			spare[read.id] = nil
+		end
+		task.wait(if read then 0 else 0.1)
+	end
+end)
+
+-- Sends the shapes the server asked for, slowly, in small slices.
+local asked: { string } = {}
+remote.OnClientEvent:Connect(function(what: string, key: any)
+	if what == "send" and shapes[key] then
+		table.insert(asked, key)
+	end
+end)
+task.spawn(function()
+	while true do
+		-- What matters most on screen goes first.
+		local first = 1
+		for index, other in asked do
+			if (shapes[other].rank or 50) < (shapes[asked[first]].rank or 50) then
+				first = index
+			end
+		end
+		local key = table.remove(asked, first)
+		if key then
+			local shape = shapes[key]
+			local ok, problem = pcall(function()
+				local out: any
+				if shape.data then
+					out = nil
+				elseif shape.part then
+					local copy = shape.part:Clone()
+					copy:ClearAllChildren()
+					out = scanShape(copy)
+				else
+					local mesh = openMesh(shape.content)
+					local fine, result = pcall(readMesh, mesh)
+					closeMesh(mesh, shape.content)
+					if not fine then
+						error(result, 0)
+					end
+					out = result
+				end
+				local data = shape.data or pack(HttpService:JSONEncode(out))
+				local size = buffer.len(data)
+				local count = math.ceil(size / SLICE)
+				for i = 1, count do
+					local length = math.min(SLICE, size - (i - 1) * SLICE)
+					local slice = buffer.create(length)
+					buffer.copy(slice, 0, data, (i - 1) * SLICE, length)
+					hub.sentBytes += length
+					remote:FireServer("shape", key, i, count, slice)
+					task.wait(SLICE_WAIT * length / SLICE)
+				end
+			end)
+			if not ok then
+				remote:FireServer("shape", key, 0)
+				trouble("shape", problem)
+			end
+		end
+		task.wait(if key then 0 else 0.1)
+	end
+end)
+
+return {
+	shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
+}

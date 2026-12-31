@@ -1,0 +1,4726 @@
+<roblox version="4"><Item class="Folder" referent="RRohog"><Properties><string name="Name">Rohog</string></Properties><Item class="RemoteEvent" referent="RSend"><Properties><string name="Name">Send</string></Properties></Item><Item class="BindableEvent" referent="RGameEvent"><Properties><string name="Name">GameEvent</string></Properties></Item><Item class="Script" referent="RServer"><Properties><string name="Name">Server</string><ProtectedString name="Source">--!strict
+-- Rohog recorder, server side. Holds the last moments of each player in memory and posts them to
+-- Rohog when that player leaves. Nothing else about a session is sent.
+local AnalyticsService = game:GetService("AnalyticsService")
+local AssetService = game:GetService("AssetService")
+local EncodingService = game:GetService("EncodingService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
+local KEY = "" -- lets this game send recordings. It can't read any.
+
+-- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
+-- plus one every two seconds while new models and pictures are saved.
+local POST_EVERY = 1
+local MAX_BODY = 900000 -- Roblox refuses request bodies over about 1 MB
+local MAX_WAITING = 24000000 -- bytes held in memory while Rohog can't be reached
+local MAX_MESSAGE = 1000000
+local MAX_PLAYER = 8000000 -- bytes held for one player
+local MAX_SHAPE = 850000
+local AT_ONCE = 6 -- shapes one player sends at a time
+local MESH_POINTS = 40000 -- largest mesh to read here
+local PICTURE_SIDE = 400 -- pictures are shrunk to this many pixels
+local READERS = 4 -- models and pictures fetched from Roblox at the same time
+local MAX_OUTBOX = 4000000 -- bytes read but not sent yet
+
+-- What one player's device can make this server do. A real one stays far below these, a tampered one can't get past them.
+local MOST_MESSAGES = 200 -- a second
+local MOST_ASKED = 6000 -- new models and pictures, for as long as this server runs
+local MOST_SHAPES = 60000000 -- bytes of models, for as long as this server runs
+local KEY_GAP = 3 -- seconds between two whole pictures
+local SEND_LIMIT = 120 -- seconds a player who was asked for models may send nothing
+local PER_PIECE = 64 -- bytes a piece of a recording takes besides its data
+
+local root = script.Parent
+local remote = root:WaitForChild("Send") :: RemoteEvent
+
+local function request(method: string, path: string, body: string?, kind: string?): any
+	local ok, answer = pcall(function()
+		local headers: { [string]: string } = { ["Authorization"] = "Bearer " .. KEY }
+		if kind then
+			headers["Content-Type"] = kind
+		end
+		return HttpService:RequestAsync({
+			Url = ADDRESS .. path,
+			Method = method :: any,
+			Headers = headers,
+			Body = body,
+		})
+	end)
+	if ok then
+		return answer
+	end
+	return { Success = false, StatusCode = 0, Body = tostring(answer) }
+end
+
+------------------------------------------------------------------------------------- Settings
+
+-- What Rohog already has, and how many players to record. Asked once, when the server starts.
+local known: { [string]: boolean } = {}
+local share = 0
+local window = 15 -- seconds kept before a player leaves
+local ready = false
+local function connect(): boolean
+	local answer = request("GET", "/v1/settings")
+	if answer.Success then
+		local ok, settings = pcall(function()
+			return HttpService:JSONDecode(answer.Body)
+		end)
+		if ok and type(settings) == "table" then
+			for _, key in settings.have or {} do
+				known[key] = true
+			end
+			share = tonumber(settings.share) or 0
+			window = math.clamp(tonumber(settings.window) or 15, 5, 300)
+			return true
+		end
+	elseif string.find(tostring(answer.Body), "not enabled") then
+		warn("[Rohog] Turn on Game Settings &gt; Security &gt; Allow HTTP Requests, then press Play again.")
+	elseif answer.StatusCode == 401 then
+		warn("[Rohog] This game's key was refused. Get a fresh Rohog file.")
+	else
+		warn("[Rohog] Can't reach Rohog at " .. ADDRESS .. ". Nothing is being recorded.")
+	end
+	return false
+end
+
+------------------------------------------------------------------------------------- Recording
+
+-- A session is a list of parts. Each part starts with the whole picture at that moment, so older
+-- parts can go once a newer one covers the window.
+type Part = { full: number?, list: { string }, bytes: number }
+type Session = { id: string, started: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
+type Frame = { id: string, number: number, data: string }
+local sessions: { [Player]: Session } = {}
+local queue: { Frame } = {}
+local waiting = 0
+local posting = false
+
+local function add(session: Session, data: string)
+	local parts = session.parts
+	local last = parts[#parts]
+	table.insert(last.list, data)
+	last.bytes += #data + PER_PIECE
+	while parts[2] and parts[2].full and os.clock() - parts[2].full :: number &gt;= window do
+		table.remove(parts, 1)
+	end
+	local total = 0
+	for _, part in parts do
+		total += part.bytes
+	end
+	if total &gt; MAX_PLAYER then
+		warn(string.format("[Rohog] A recording grew past %d MB and was dropped.", MAX_PLAYER // 1000000))
+		session.stopped = true
+		session.parts = {}
+	end
+end
+
+local function submit(session: Session, why: string)
+	if session.stopped then
+		return
+	end
+	local list = { session.head }
+	for _, part in session.parts do
+		table.move(part.list, 1, #part.list, #list + 1, list)
+	end
+	table.insert(list, HttpService:JSONEncode({ ["end"] = { t = os.clock() - session.started, why = why } }) .. "\n")
+	local size = 0
+	for _, data in list do
+		size += #data
+	end
+	if waiting + size &gt; MAX_WAITING then
+		return -- a recording with a hole in it can't be played, so it's all or nothing
+	end
+	waiting += size
+	for number, data in list do
+		table.insert(queue, { id = session.id, number = number, data = data })
+	end
+end
+
+-- One request holds many pieces, each marked with its session and its place in it. Rohog skips
+-- pieces it already has, so sending again after a timeout is safe.
+local function post(): boolean
+	if posting then
+		return false
+	end
+	posting = true
+	local parts, size, count = {}, 0, 0
+	for _, frame in queue do
+		if count &gt; 0 and size + #frame.data + 16 &gt; MAX_BODY then
+			break
+		end
+		table.insert(parts, frame.id .. string.pack("&lt;I4I4", frame.number, #frame.data) .. frame.data)
+		size += #frame.data + 16
+		count += 1
+	end
+	local fine = true
+	if count &gt; 0 then
+		local answer = request("POST", "/v1/record", table.concat(parts), "application/octet-stream")
+		fine = answer.Success
+		-- A refusal won't change by asking again. Anything else is tried later.
+		if fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
+			for i = 1, count do
+				waiting -= #queue[i].data
+			end
+			queue = table.move(queue, count + 1, #queue, 1, {})
+			fine = true
+		end
+	end
+	posting = false
+	return fine
+end
+
+local function begin(player: Player)
+	if sessions[player] or player.Parent ~= Players then
+		return
+	end
+	local id = string.upper(string.sub(HttpService:GenerateGUID(false), 1, 8)) -- Rohog wants capitals
+	sessions[player] = {
+		id = id,
+		started = os.clock(),
+		head = HttpService:JSONEncode({
+			session = {
+				id = id,
+				game = game.Name,
+				placeId = game.PlaceId,
+				version = game.PlaceVersion,
+				studio = RunService:IsStudio(),
+				startedAt = os.time(),
+			},
+		}) .. "\n",
+		parts = { { full = os.clock(), list = {}, bytes = 0 } },
+		stopped = false,
+		keyAt = 0,
+	}
+	remote:FireClient(player, "start")
+	-- Roblox says whether this player is new here or spends a lot. Only that word is kept.
+	task.spawn(function()
+		local ok, about = pcall(function()
+			return (AnalyticsService :: any):GetPlayerSegmentsAsync(player)
+		end)
+		if ok and about and about.HasData then
+			local status = tostring(about.UserNewReturningStatus and about.UserNewReturningStatus.Name)
+			local group = if about.ActivePayerStatus and about.ActivePayerStatus.Name == "Top15Percent" then "spender" elseif status == "New" then "new" elseif status == "Returning" then "returning" else nil
+			if group and player.Parent then
+				remote:FireClient(player, "group", group)
+			end
+		end
+	end)
+end
+
+---------------------------------------------------------------------------- Models and pictures
+
+-- Each is saved once per game. `askers` are players who have a new one, `holder` is the one sending it.
+local askers: { [string]: { [Player]: boolean } } = {}
+local holder: { [string]: Player } = {}
+local slices: { [string]: { string } } = {}
+local after: { [string]: { string } } = {} -- scans waiting to hear whether the real mesh could be read
+local unreadable: { [string]: boolean } = {}
+local drawnBy: { [string]: { [Player]: boolean } } = {}
+local reading: { string } = {}
+local queuedRead: { [string]: boolean } = {}
+local outbox: { { key: string, data: string } } = {}
+local outboxBytes = 0
+-- How much each one matters to the player who asked, lowest first. 0 is something a player holds.
+local ranks: { [string]: number } = {}
+local function first(list: { string }): number
+	local best, lowest = 1, math.huge
+	for index, key in list do
+		local rank = ranks[key] or 1000
+		if rank &lt; lowest then
+			best, lowest = index, rank
+		end
+	end
+	return best
+end
+
+-- Counted by user, so leaving and coming back doesn't start it over.
+type Use = { asked: number, bytes: number, second: number, messages: number, heard: number }
+local uses: { [number]: Use } = {}
+local function useOf(player: Player): Use
+	local use = uses[player.UserId]
+	if not use then
+		use = { asked = 0, bytes = 0, second = 0, messages = 0, heard = 0 }
+		uses[player.UserId] = use
+	end
+	return use
+end
+-- Whether this player may add one more thing to the lists below.
+local function mayAdd(player: Player): boolean
+	local use = useOf(player)
+	if use.asked &gt;= MOST_ASKED then
+		return false
+	end
+	use.asked += 1
+	return true
+end
+
+local function assign(player: Player)
+	if outboxBytes &gt; MAX_OUTBOX or useOf(player).bytes &gt; MOST_SHAPES then
+		return -- asked again once some of it has been sent
+	end
+	local busy = 0
+	for _, who in holder do
+		if who == player then
+			busy += 1
+		end
+	end
+	if busy &gt;= AT_ONCE then
+		return
+	end
+	local free = {}
+	for key, players in askers do
+		if players[player] and not holder[key] then
+			table.insert(free, key)
+		end
+	end
+	if busy == 0 then
+		useOf(player).heard = os.clock()
+	end
+	while busy &lt; AT_ONCE and #free &gt; 0 do
+		local key = table.remove(free, first(free)) :: string
+		holder[key] = player
+		busy += 1
+		remote:FireClient(player, "send", key)
+	end
+end
+
+local function want(player: Player, key: string)
+	if not known[key] and not (askers[key] and askers[key][player]) and mayAdd(player) then
+		askers[key] = askers[key] or {}
+		askers[key][player] = true
+	end
+end
+
+-- This player can't or won't send it, so someone else who has it may.
+local function pass(player: Player, key: string)
+	holder[key], slices[key] = nil, nil
+	if askers[key] then
+		askers[key][player] = nil
+		if next(askers[key]) == nil then
+			askers[key] = nil
+		end
+	end
+end
+
+local function keep(key: string, data: string)
+	known[key] = true
+	askers[key], holder[key], slices[key] = nil, nil, nil
+	table.insert(outbox, { key = key, data = data })
+	outboxBytes += #data
+end
+
+local function onAsk(player: Player, list: { any }, order: any)
+	-- How near it is to the player. Only for what is really on a list here.
+	local function rankAs(name: string, index: number)
+		local rank = if type(order) == "table" then tonumber(order[index]) or 1000 else 1000
+		if (askers[name] or queuedRead[name]) and not known[name] and rank &lt; (ranks[name] or math.huge) then
+			ranks[name] = rank
+		end
+	end
+	for i = 1, math.min(#list, 3000) do
+		local ask = list[i]
+		if type(ask) ~= "string" or #ask &gt; 60 then
+			continue
+		end
+		local scan, mesh = string.match(ask, "^(s%x+)|(%d+)$")
+		if scan and mesh then
+			if unreadable[mesh] then
+				want(player, scan)
+			elseif not known[mesh] and not (askers[scan] and askers[scan][player]) then
+				want(player, scan)
+				if askers[scan] and askers[scan][player] then
+					after[mesh] = after[mesh] or {}
+					if not table.find(after[mesh], scan) then
+						table.insert(after[mesh], scan)
+					end
+					holder[scan] = holder[scan] or (root :: any) -- on hold until the mesh has been tried
+				end
+			end
+			rankAs(scan, i)
+		elseif string.match(ask, "^[ms]%x+$") and #ask == 25 then
+			want(player, ask)
+			rankAs(ask, i)
+		elseif string.match(ask, "^i8%d+$") and #ask == 17 then
+			-- A picture the game drew itself, named after its pixels. Saved only when two players have the same one, so
+			-- nothing that is about one player.
+			if not known[ask] and not (drawnBy[ask] and drawnBy[ask][player]) and mayAdd(player) then
+				local players = drawnBy[ask] or {}
+				drawnBy[ask] = players
+				players[player] = true
+				local count = 0
+				for _ in players do
+					count += 1
+				end
+				if count &gt; 1 or RunService:IsStudio() then
+					for other in players do
+						want(other, ask)
+						assign(other)
+					end
+				end
+			end
+		elseif string.match(ask, "^i?%d+$") and #ask &lt;= 21 then
+			if not known[ask] and not queuedRead[ask] and mayAdd(player) then
+				queuedRead[ask] = true
+				table.insert(reading, ask)
+			end
+			rankAs(ask, i)
+		end
+	end
+	assign(player)
+end
+
+local function onShape(player: Player, key: any, index: any, count: any, slice: any)
+	if type(key) ~= "string" or holder[key] ~= player then
+		return
+	end
+	if index == 0 then -- this player couldn't read it
+		pass(player, key)
+		assign(player)
+		return
+	end
+	local have = slices[key] or {}
+	slices[key] = have
+	if type(slice) ~= "buffer" or type(count) ~= "number" or index ~= #have + 1 or index &gt; count or count % 1 ~= 0 or count &gt; 60 or buffer.len(slice) &gt; 30000 then
+		return
+	end
+	table.insert(have, buffer.tostring(slice))
+	local use = useOf(player)
+	use.bytes += buffer.len(slice)
+	use.heard = os.clock()
+	if #have == count then
+		local data = table.concat(have)
+		if #data &lt;= MAX_SHAPE then
+			keep(key, data)
+		else
+			pass(player, key)
+		end
+		assign(player)
+	end
+end
+
+local function pack(text: string): string
+	local ok, small = pcall(function()
+		return buffer.tostring(EncodingService:CompressBuffer(buffer.fromstring(text), Enum.CompressionAlgorithm.Zstd, 9))
+	end)
+	return if ok then small else text
+end
+
+-- Meshes with an ID. Roblox lets a game read the ones its owner has access to.
+-- A little per frame, so the game server never waits for it.
+local workingSince = 0
+local function breathe()
+	if os.clock() - workingSince &gt; 0.001 then
+		task.wait()
+		workingSince = os.clock()
+	end
+end
+-- Reads many points, colors or corners of a model in one go. A Roblox that can't do that yet reads them one by one.
+local function readAll(mesh: any, ids: { number }, one: (id: number) -&gt; any): ({ any }, { any }?)
+	if #ids == 0 then
+		return {}, nil
+	end
+	local ok, values, more = pcall(mesh.BatchGetValues, mesh, ids)
+	if ok and values then
+		return values, more
+	end
+	local out = {}
+	for i, id in ids do
+		out[i] = one(id)
+	end
+	return out, nil
+end
+local function readCorners(mesh: any, kind: string, faces: { number }, one: (face: number) -&gt; any): { any }
+	local ok, corners = pcall(function()
+		return mesh:BatchGetFaceAttributes((Enum :: any).MeshAttribute[kind], faces)
+	end)
+	if ok and corners then
+		return corners
+	end
+	local out = {}
+	for i, face in faces do
+		out[i] = one(face)
+	end
+	return out
+end
+local function readMesh(id: string, mesh: any): boolean
+	workingSince = os.clock()
+	local vertices = mesh:GetVertices()
+	if #vertices &gt; MESH_POINTS then
+		mesh:Destroy()
+		return false
+	end
+	local function short(v: number): number
+		return math.floor(v * 1000 + 0.5) / 1000
+	end
+	local index, points = {}, {}
+	local places = readAll(mesh, vertices, function(id)
+		return mesh:GetPosition(id)
+	end)
+	for i, vertex in vertices do
+		index[vertex] = i - 1
+		local p = places[i]
+		table.insert(points, short(p.X))
+		table.insert(points, short(p.Y))
+		table.insert(points, short(p.Z))
+		breathe()
+	end
+	local uvIndex, uvs, faces, uvFaces = {}, {}, {}, {}
+	-- Painted colors: each different one once, and which one every corner has.
+	local palette, colorAt, colorOf, faceColors = {}, {}, {}, {}
+	local colorName: { [number]: string } = {}
+	local ids = mesh:GetColors()
+	local shades, alphas = readAll(mesh, ids, function(id)
+		return mesh:GetColor(id)
+	end)
+	for i, id in ids do
+		local alpha = (if alphas then alphas[i] else mesh:GetColorAlpha(id)) or 1
+		colorName[id] = "#" .. (shades[i] or Color3.new(1, 1, 1)):ToHex() .. if alpha &lt; 0.995 then string.format("%02x", math.round(alpha * 255)) else ""
+	end
+	local function colorIndex(color: number?): number
+		local known = colorOf[color or 0]
+		if known then
+			return known
+		end
+		local text = if color then colorName[color] or "#ffffff" else "#ffffff"
+		if not colorAt[text] then
+			table.insert(palette, text)
+			colorAt[text] = #palette - 1
+		end
+		colorOf[color or 0] = colorAt[text]
+		return colorAt[text]
+	end
+	local list = mesh:GetFaces()
+	local corners = readCorners(mesh, "Vertex", list, function(face)
+		return mesh:GetFaceVertices(face)
+	end)
+	local tints = readCorners(mesh, "Color", list, function(face)
+		return mesh:GetFaceColors(face)
+	end)
+	local maps = readCorners(mesh, "UV", list, function(face)
+		return mesh:GetFaceUVs(face)
+	end)
+	local spots = {}
+	local uvIds = mesh:GetUVs()
+	for i, at in readAll(mesh, uvIds, function(id)
+		return mesh:GetUV(id)
+	end) do
+		spots[uvIds[i]] = at
+	end
+	for at, around in corners do
+		local uvCorners, colors = maps[at] or {}, tints[at] or {}
+		for i = 2, #around - 1 do
+			for _, k in { 1, i, i + 1 } do
+				table.insert(faces, index[around[k]])
+				table.insert(faceColors, colorIndex(colors[k]))
+				local uv = uvCorners[k]
+				if uv and not uvIndex[uv] then
+					local spot = spots[uv]
+					if spot then
+						uvIndex[uv] = #uvs / 2
+						table.insert(uvs, short(spot.X))
+						table.insert(uvs, short(spot.Y))
+					end
+				end
+				table.insert(uvFaces, if uv then uvIndex[uv] or 0 else 0)
+			end
+		end
+		breathe()
+	end
+	mesh:Destroy()
+	local painted = #palette &gt; 1 or palette[1] ~= nil and palette[1] ~= "#ffffff"
+	local data = pack(HttpService:JSONEncode({
+		points = points, faces = faces, uvs = uvs, uvFaces = uvFaces,
+		palette = if painted then palette else nil, faceColors = if painted then faceColors else nil,
+	}))
+	if #data &gt; MAX_SHAPE then
+		return false
+	end
+	keep(id, data)
+	return true
+end
+
+-- Pictures the game's owner has access to.
+local function readPicture(key: string, image: any): boolean
+	local full = image.Size
+	local shrink = math.min(1, PICTURE_SIDE / math.max(full.X, full.Y))
+	local size = Vector2.new(math.max(1, math.floor(full.X * shrink)), math.max(1, math.floor(full.Y * shrink)))
+	local small = image
+	if shrink &lt; 1 then
+		small = AssetService:CreateEditableImage({ Size = size })
+		small:DrawImageTransformed(Vector2.zero, size / full, 0, image, {
+			CombineType = Enum.ImageCombineType.Overwrite,
+			PivotPoint = Vector2.zero,
+		})
+	end
+	task.wait()
+	-- Width, height and the full size, then the pixels.
+	local pixels = small:ReadPixelsBuffer(Vector2.zero, size)
+	local raw = buffer.create(8 + buffer.len(pixels))
+	for index, side in { size.X, size.Y, full.X, full.Y } do
+		buffer.writeu16(raw, index * 2 - 2, side)
+	end
+	buffer.copy(raw, 8, pixels)
+	task.wait()
+	local ok, packed = pcall(function()
+		return EncodingService:CompressBuffer(raw, Enum.CompressionAlgorithm.Zstd, 1)
+	end)
+	keep(key, buffer.tostring(if ok then packed else raw))
+	if small ~= image then
+		small:Destroy()
+	end
+	image:Destroy()
+	return true
+end
+
+-- Several are fetched at the same time, because that is mostly waiting. Only one is worked on at a time.
+local working = false
+local function readOne(key: string): boolean
+	local picture = string.sub(key, 1, 1) == "i"
+	local content = Content.fromUri("rbxassetid://" .. if picture then string.sub(key, 2) else key)
+	local got, object = pcall(function(): any
+		return if picture then AssetService:CreateEditableImageAsync(content) else AssetService:CreateEditableMeshAsync(content)
+	end)
+	if not got or not object then
+		return false
+	end
+	while working do
+		task.wait()
+	end
+	working = true
+	local ok, fine = pcall(if picture then readPicture else readMesh, key, object)
+	task.wait() -- the next one starts in a new frame
+	working = false
+	return ok and fine
+end
+
+for _ = 1, READERS do
+	task.spawn(function()
+		while true do
+			if #reading == 0 or outboxBytes &gt; MAX_OUTBOX then
+				task.wait(0.5)
+				continue
+			end
+			local key = table.remove(reading, first(reading)) :: string
+			local fine = readOne(key)
+			if string.sub(key, 1, 1) ~= "i" then
+				unreadable[key] = not fine
+				for _, scan in after[key] or {} do
+					if holder[scan] == (root :: any) then
+						holder[scan] = nil
+					end
+					if fine then
+						askers[scan] = nil
+					end
+				end
+				after[key] = nil
+				for player in sessions do
+					assign(player)
+				end
+			end
+			task.wait()
+		end
+	end)
+end
+
+--------------------------------------------------------------------------------------- Running
+
+local function pick(player: Player)
+	if ready and not sessions[player] and math.random() &lt; share then
+		begin(player)
+	end
+end
+
+-- Players who say they are ready before Rohog has answered are picked once it has.
+local early: { [Player]: boolean } = {}
+remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown, b: unknown, c: unknown, d: unknown)
+	if player.Parent ~= Players then
+		return -- the last words of someone who has already left
+	end
+	local use = useOf(player)
+	local second = os.clock() // 1
+	if use.second ~= second then
+		use.second, use.messages = second, 0
+	end
+	use.messages += if what == "ask" and type(a) == "table" then 1 + #(a :: any) // 50 else 1
+	if use.messages &gt; MOST_MESSAGES then
+		return
+	end
+	if what == "ready" then
+		if early[player] == nil then
+			early[player] = true
+			pick(player)
+		end
+		return
+	end
+	local session = sessions[player]
+	if not session or session.stopped then
+		return
+	end
+	if what == "log" and type(a) == "buffer" then
+		if buffer.len(a) &lt;= MAX_MESSAGE then
+			add(session, buffer.tostring(a))
+		end
+	elseif what == "key" then
+		if session.parts[#session.parts].full and os.clock() - session.keyAt &gt;= KEY_GAP then
+			session.keyAt = os.clock()
+			table.insert(session.parts, { full = nil, list = {}, bytes = 0 })
+		end
+	elseif what == "keyed" then
+		session.parts[#session.parts].full = os.clock()
+	elseif what == "ask" and type(a) == "table" then
+		onAsk(player, a :: any, b)
+	elseif what == "shape" then
+		onShape(player, a, b, c, d)
+	end
+end)
+
+local function finish(player: Player, why: string)
+	early[player] = nil
+	for key, who in holder do
+		if who == player then
+			holder[key], slices[key] = nil, nil
+		end
+	end
+	for key, players in drawnBy do
+		players[player] = nil
+		if next(players) == nil then
+			drawnBy[key] = nil
+		end
+	end
+	for key, players in askers do
+		players[player] = nil
+		if next(players) == nil then
+			askers[key], holder[key] = nil, nil
+		end
+	end
+	local session = sessions[player]
+	if session then
+		sessions[player] = nil
+		submit(session, why)
+	end
+	for other in sessions do
+		assign(other)
+	end
+end
+
+Players.PlayerRemoving:Connect(function(player: Player, reason: Enum.PlayerExitReason?)
+	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left")
+end)
+
+-- Roblox gives a closing server 30 seconds.
+game:BindToClose(function()
+	for player in table.clone(sessions) do
+		finish(player, if RunService:IsStudio() then "left" else "shutdown")
+	end
+	local limit = os.clock() + 25
+	while (#queue &gt; 0 or posting) and os.clock() &lt; limit do
+		if not post() then
+			task.wait(0.5)
+		end
+	end
+end)
+
+ready = connect()
+while not ready do
+	if RunService:IsStudio() then
+		return
+	end
+	task.wait(120)
+	ready = connect()
+end
+print("[Rohog] Connected to " .. ADDRESS)
+for player in table.clone(early) do
+	pick(player)
+end
+
+-- Models and pictures go together, as many as fit in one request: the length of the key, the key, the length of
+-- the data, the data. A Rohog that doesn't know that address yet gets them one by one.
+local together = true
+local function single(item: { key: string, data: string }): any
+	local key = item.key
+	if string.sub(key, 1, 1) ~= "i" then
+		return request("POST", "/v1/shape/" .. key, item.data, "application/octet-stream")
+	end
+	local raw = buffer.fromstring(item.data)
+	pcall(function()
+		raw = EncodingService:DecompressBuffer(raw, Enum.CompressionAlgorithm.Zstd)
+	end)
+	local pixels = buffer.create(buffer.len(raw) - 8)
+	buffer.copy(pixels, 0, raw, 8)
+	return request("POST", "/v1/picture/" .. string.sub(key, 2), string.format(
+		'{"width":%d,"height":%d,"full":[%d,%d],"pixels":"%s"}',
+		buffer.readu16(raw, 0), buffer.readu16(raw, 2), buffer.readu16(raw, 4), buffer.readu16(raw, 6),
+		buffer.tostring(EncodingService:Base64Encode(pixels))
+	), "application/json")
+end
+
+task.spawn(function()
+	local rest = 2 -- at most one request every two seconds
+	while true do
+		task.wait(rest)
+		if #outbox == 0 then
+			continue
+		end
+		local count, size, parts = 0, 0, {}
+		for _, item in outbox do
+			if count &gt; 0 and (not together or size + #item.data + 32 &gt; MAX_BODY) then
+				break
+			end
+			count += 1
+			size += #item.data + 32
+			table.insert(parts, string.pack("&lt;s1s4", item.key, item.data))
+		end
+		local answer = if together
+			then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
+			else single(outbox[1])
+		if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
+			together = false
+			continue -- one by one from now on
+		end
+		local refused = answer.StatusCode == 400 or answer.StatusCode == 413
+		if answer.Success or refused then
+			for i = 1, count do
+				local item = outbox[i]
+				outboxBytes -= #item.data
+				ranks[item.key] = nil
+				if refused then
+					known[item.key], queuedRead[item.key] = nil, nil -- another player can try again
+				end
+			end
+			outbox = table.move(outbox, count + 1, #outbox, 1, {})
+			rest = 2
+			for player in sessions do
+				assign(player)
+			end
+		else
+			rest = math.min(rest * 2, 60) -- out of reach for now
+		end
+	end
+end)
+
+-- A player who holds models and sends nothing lets go of them, so others can send theirs.
+task.spawn(function()
+	while true do
+		task.wait(30)
+		for key, player in table.clone(holder) do
+			if player ~= (root :: any) and os.clock() - useOf(player).heard &gt; SEND_LIMIT then
+				pass(player, key)
+			end
+		end
+		for player in sessions do
+			assign(player)
+		end
+	end
+end)
+
+local pause = POST_EVERY
+while true do
+	task.wait(pause)
+	if #queue == 0 then
+		continue
+	end
+	if post() then
+		pause = POST_EVERY
+	else
+		pause = math.min(pause * 2, 60)
+	end
+end
+</ProtectedString><token name="RunContext">1</token></Properties></Item><Item class="Script" referent="RClient"><Properties><string name="Name">Client</string><ProtectedString name="Source">--!strict
+-- Rohog recorder, player side. Watches UI, presses, camera, world and FPS, and sends
+-- one small compressed batch a second to the server script next to it. It never changes the game.
+-- Only the end of a session is kept, so every so often it also sends the whole picture as it is now
+-- (a "key"), and the server throws away what came before. The work is split over the modules inside this script.
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
+
+for _, name in { "Common", "Shapes", "Screen", "World", "Effects" } do
+	script:WaitForChild(name)
+end
+local Common = require(script.Common)
+local ask, hub, remote, gameEvent, player, playerGui, RECORD_WORLD = Common.ask, Common.hub, Common.remote, Common.gameEvent, Common.player, Common.playerGui, Common.RECORD_WORLD
+local RECORD_LIGHTING, RECORD_EFFECTS, RECORD_UI, RECORD_INPUT, RECORD_PLAYERS, WORLD_EVERY, BODY_EVERY = Common.RECORD_LIGHTING, Common.RECORD_EFFECTS, Common.RECORD_UI, Common.RECORD_INPUT, Common.RECORD_PLAYERS, Common.WORLD_EVERY, Common.BODY_EVERY
+local SAMPLE, WORLD_LIMIT, facts, KEY_EVERY, now, exactly, r1 = Common.SAMPLE, Common.WORLD_LIMIT, Common.facts, Common.KEY_EVERY, Common.now, Common.exactly, Common.r1
+local r2, r3, newBatch, log, trouble, clean, place = Common.r2, Common.r3, Common.newBatch, Common.log, Common.trouble, Common.clean, Common.place
+local pack, spent = Common.pack, Common.spent
+local Shapes = require(script.Shapes)
+local allUses = Shapes.allUses
+local Screen = require(script.Screen)
+local uiIds, uiSent, views, markUi, forgetUi, watchUi, lookAtUi = Screen.uiIds, Screen.uiSent, Screen.views, Screen.markUi, Screen.forgetUi, Screen.watchUi, Screen.lookAtUi
+local readUi, onBegan, onEnded, samplePresses, sampleMouse, sampleCursor = Screen.readUi, Screen.onBegan, Screen.onEnded, Screen.samplePresses, Screen.sampleMouse, Screen.sampleCursor
+local World = require(script.World)
+local world, order, bending, waiting, unseen, told, LIMBS = World.world, World.order, World.bending, World.waiting, World.unseen, World.told, World.LIMBS
+local limbs, allSkins, showsNothing, forgetPart, scanWorld, sampleMoving, sampleBodies = World.limbs, World.allSkins, World.showsNothing, World.forgetPart, World.scanWorld, World.sampleMoving, World.sampleBodies
+local sampleBends, sampleSigns = World.sampleBends, World.sampleSigns
+local Effects = require(script.Effects)
+local lamps, addLamp, forgetLamp, sampleLamps, effectList, forgetEffect, sampleEffects = Effects.lamps, Effects.addLamp, Effects.forgetLamp, Effects.sampleLamps, Effects.effectList, Effects.forgetEffect, Effects.sampleEffects
+local addEffect, groundList, sampleGround, describeLighting, sampleLighting = Effects.addEffect, Effects.groundList, Effects.sampleGround, Effects.describeLighting, Effects.sampleLighting
+
+local allFrames, allSeconds, lastFacts = 0, 0, 0
+
+local shots: { any } = {}
+local function sampleCamera()
+	local camera = workspace.CurrentCamera
+	if camera then
+		local row: any = place(camera.CFrame)
+		row[8] = r1(camera.FieldOfView)
+		local axis, angle = camera.CFrame:ToAxisAngle()
+		local s = math.sin(angle / 2)
+		for k, v in { axis.X * s, axis.Y * s, axis.Z * s, math.cos(angle / 2) } do
+			row[k + 3] = math.floor(v * 10000 + 0.5) / 10000
+		end
+		table.insert(row, 1, exactly())
+		table.insert(shots, row)
+	end
+end
+
+-- Keep only the camera samples needed to rebuild the path between them.
+local function flushCamera()
+	local count = #shots
+	if count == 0 then
+		return
+	end
+	local keep = { [1] = true, [count] = true }
+	local stack = { { 1, count } }
+	while #stack &gt; 0 do
+		local range = table.remove(stack) :: any
+		local a, b = shots[range[1]], shots[range[2]]
+		local worst, at = 1, nil
+		for i = range[1] + 1, range[2] - 1 do
+			local row = shots[i]
+			local u = if b[1] &gt; a[1] then (row[1] - a[1]) / (b[1] - a[1]) else 0
+			for k = 2, 9 do
+				local tolerance = if k &lt;= 4 then 0.02 elseif k &lt;= 8 then 0.0006 else 0.1
+				local off = math.abs(a[k] + (b[k] - a[k]) * u - row[k]) / tolerance
+				if off &gt; worst then
+					worst, at = off, i
+				end
+			end
+		end
+		if at then
+			keep[at] = true
+			table.insert(stack, { range[1], at })
+			table.insert(stack, { at, range[2] })
+		end
+	end
+	for i, row in shots do
+		if keep[i] then
+			table.insert(hub.batch.camera, row)
+		end
+	end
+	shots = {}
+end
+
+local function fire(text: string)
+	local data = pack(text)
+	hub.sentBytes += buffer.len(data)
+	remote:FireServer("log", data)
+end
+
+-- Turning a batch into text and packing it takes a while when a lot happened, so that work is spread over frames.
+local sending = false
+local function send()
+	local PIECE = 120 -- parts of the world in one line
+	local HANDFUL = 60000 -- letters packed at once
+	if sending then
+		return -- what is new waits in the next batch
+	end
+	sending = true
+	local began = os.clock()
+	flushCamera()
+	local current: any = hub.batch
+	hub.batch = newBatch()
+	local lines, letters = {}, 0
+	local function rest() -- waits for the next frame once this one has had a millisecond of it
+		if os.clock() - began &gt; 0.001 then
+			spent("send", os.clock() - began)
+			task.wait()
+			began = os.clock()
+		end
+	end
+	local function off()
+		if #lines &gt; 0 then
+			fire(table.concat(lines, "\n") .. "\n")
+			lines, letters = {}, 0
+			rest()
+		end
+	end
+	local function add(out: any)
+		local line = HttpService:JSONEncode(out)
+		table.insert(lines, line)
+		letters += #line
+		if letters &gt; HANDFUL then
+			off()
+		end
+		rest()
+	end
+	local ok, problem = pcall(function()
+		if #current.uses &gt; 0 or #current.skins &gt; 0 then
+			add({ uses = current.uses, skins = current.skins })
+		end
+		for _, key in { "world", "ui", "log" } do
+			local all = current[key]
+			for first = 1, #all, PIECE do
+				add({ [key] = table.move(all, first, math.min(first + PIECE - 1, #all), 1, {}) })
+			end
+		end
+		if current.facts then
+			add({ facts = current.facts })
+		end
+		local out: any = {}
+		for _, key in { "stats", "camera" } do
+			if #current[key] &gt; 0 then
+				out[key] = current[key]
+			end
+		end
+		if next(out) then
+			add(out)
+		end
+		off()
+	end)
+	spent("send", os.clock() - began)
+	sending = false
+	if not ok then
+		trouble("send", problem)
+	end
+	ask()
+end
+
+local function guard(name: string, action: (more: boolean?) -&gt; (), more: boolean?)
+	local before = os.clock()
+	local ok, problem = pcall(action, more)
+	spent(name, os.clock() - before)
+	if not ok then
+		trouble(name, problem)
+	end
+end
+
+local function addPart(object: Instance)
+	if object:IsA("BasePart") then
+		if RECORD_WORLD then
+			table.insert(waiting, object)
+		end
+	elseif object:IsA("Light") then
+		addLamp(object)
+	elseif object:IsA("GuiBase2d") or object:IsA("UIBase") then
+		watchUi(object)
+	elseif RECORD_EFFECTS then
+		addEffect(object)
+	end
+end
+
+local function queueWorld()
+	local camera = workspace.CurrentCamera
+	local eye = if camera then camera.CFrame.Position else Vector3.zero
+	local list = {}
+	for index, object in workspace:GetDescendants() do
+		if object:IsA("GuiBase2d") or object:IsA("UIBase") then
+			watchUi(object)
+		elseif object:IsA("Light") then
+			addLamp(object)
+		elseif RECORD_WORLD and object:IsA("BasePart") and not LIMBS[object.Name] and showsNothing(object) then
+			table.insert(unseen, object)
+			told.listen(object)
+		elseif RECORD_WORLD and object:IsA("BasePart") then
+			local distance = (object.Position - eye).Magnitude
+			table.insert(list, { part = object, score = object.Size.Magnitude / (distance + 20) })
+		elseif RECORD_EFFECTS then
+			addEffect(object)
+		end
+		if index % 4000 == 0 then
+			task.wait()
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.score &gt; b.score
+	end)
+	for index = 1, math.min(#list, WORLD_LIMIT) do
+		table.insert(waiting, list[index].part)
+	end
+end
+
+-- The screen reports 1 x 1 until the game window is ready.
+for _ = 1, 100 do
+	local early = workspace.CurrentCamera
+	if early and early.ViewportSize.X &gt; 1 then
+		break
+	end
+	task.wait(0.03)
+end
+local camera = workspace.CurrentCamera
+local viewport = if camera then camera.ViewportSize else Vector2.new(1280, 720)
+local view = Screen.wholeScreen(viewport)
+local start: any = {
+	screen = { math.round(view.X), math.round(view.Y) },
+	device = if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then "touch" else "desktop",
+	clock = r2(Lighting.ClockTime),
+	every = r3(WORLD_EVERY), -- seconds between two places of something that moves
+	body = r3(BODY_EVERY), -- the same for players' bodies
+	errors = if Common.RECORD_ERRORS then true else nil, -- so a replay without any can say there were none
+	lighting = if RECORD_LIGHTING then describeLighting() else nil,
+}
+fire(HttpService:JSONEncode({ start = start }) .. "\n")
+
+local function changeView(object: Instance)
+	if object:IsA("BasePart") or object:IsA("Camera") then
+		local frame = object:FindFirstAncestorWhichIsA("ViewportFrame")
+		if frame then
+			views[frame] = nil
+			markUi(frame)
+		end
+	end
+end
+if RECORD_UI then
+	for _, object in playerGui:GetDescendants() do
+		watchUi(object)
+	end
+end
+playerGui.DescendantAdded:Connect(function(object)
+	watchUi(object)
+	changeView(object)
+end)
+playerGui.DescendantRemoving:Connect(function(object)
+	changeView(object)
+	local parent = object.Parent
+	forgetUi(object)
+	if parent and uiIds[parent] then
+		task.defer(markUi, parent)
+	end
+end)
+
+if RECORD_INPUT then
+	UserInputService.InputBegan:Connect(onBegan)
+	UserInputService.InputEnded:Connect(onEnded)
+end
+local menuOpen = false
+GuiService.MenuOpened:Connect(function()
+	menuOpen = true
+	log({ t = now(), ["do"] = "menu", open = true })
+end)
+GuiService.MenuClosed:Connect(function()
+	menuOpen = false
+	log({ t = now(), ["do"] = "menu", open = false })
+end)
+local function cleanData(data: any): any
+	if type(data) == "string" then
+		return clean(data)
+	elseif type(data) == "table" then
+		local copy: any = {}
+		for key, value in data do
+			copy[if type(key) == "string" then clean(key, "exact") else key] = cleanData(value)
+		end
+		return copy
+	end
+	return data
+end
+gameEvent.Event:Connect(function(name: string, data: any)
+	log({ t = now(), ["do"] = "event", name = clean(tostring(name), "exact"), data = cleanData(data) })
+end)
+
+-- Tools the player holds are part of the game, so they are kept and named.
+local holding: { [Instance]: string } = {}
+local function watchCharacter(character: Model)
+	table.clear(holding)
+	local function held(object: Instance)
+		if object:IsA("Tool") then
+			holding[object] = clean(object.Name)
+			log({ t = now(), ["do"] = "equip", name = clean(object.Name) })
+		end
+	end
+	for _, object in character:GetChildren() do
+		held(object)
+	end
+	character.ChildAdded:Connect(held)
+	character.ChildRemoved:Connect(function(object)
+		if object:IsA("Tool") then
+			holding[object] = nil
+			log({ t = now(), ["do"] = "unequip", name = clean(object.Name) })
+		end
+	end)
+end
+if RECORD_PLAYERS then
+	if player.Character then
+		watchCharacter(player.Character)
+	end
+	player.CharacterAdded:Connect(watchCharacter)
+end
+
+workspace.DescendantAdded:Connect(addPart)
+workspace.DescendantRemoving:Connect(function(object)
+	if object:IsA("BasePart") then
+		forgetPart(object)
+	elseif object:IsA("Light") then
+		forgetLamp(object)
+	elseif RECORD_EFFECTS and not object:IsA("GuiBase2d") then
+		forgetEffect(object)
+	elseif object:IsA("GuiBase2d") then
+		forgetUi(object)
+	end
+end)
+task.spawn(queueWorld)
+
+local screen = view
+local measuring = false
+-- The window changed size, or a phone was turned.
+local function changeScreen(size: Vector2)
+	if measuring then
+		return
+	end
+	measuring = true
+	viewport = size
+	task.spawn(function()
+		local ok, whole = pcall(Screen.wholeScreen, size)
+		measuring = false
+		if not ok then
+			trouble("screen", whole)
+		elseif whole ~= screen then
+			screen = whole
+			log({ t = now(), ["do"] = "screen", size = { math.round(screen.X), math.round(screen.Y) } })
+		end
+	end)
+end
+playerGui:GetPropertyChangedSignal("CurrentScreenOrientation"):Connect(function()
+	changeScreen(viewport)
+end)
+
+task.spawn(function()
+	while RECORD_WORLD do
+		guard("ground", sampleGround)
+		task.wait()
+	end
+end)
+
+-- The whole picture as it is now, a little per frame. Anything that changes meanwhile is in the
+-- normal batches too, and those say where things ended up, so nothing is lost.
+local function sendKey()
+	local KEY_PER_FRAME = 60
+	local KEY_SIZE = 90000 -- characters sent at once, before packing
+	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
+	remote:FireServer("key")
+	for _, limb in limbs do
+		limb.last = "" -- the next look at each body says everything again
+	end
+	local lines, size = {}, 0
+	local function add(out: any)
+		local line = HttpService:JSONEncode(out)
+		table.insert(lines, line)
+		size += #line
+	end
+	local function flush(all: boolean)
+		if #lines &gt; 0 and (all or size &gt; KEY_SIZE) then
+			fire(table.concat(lines, "\n") .. "\n")
+			lines, size = {}, 0
+			task.wait(KEY_WAIT)
+		end
+	end
+	local list: { any } = {}
+	local function spread(name: string)
+		if #list &gt;= KEY_PER_FRAME then
+			add({ [name] = list })
+			list = {}
+			task.wait()
+			flush(false)
+		end
+	end
+	start.screen = { math.round(screen.X), math.round(screen.Y) }
+	start.clock = r2(Lighting.ClockTime)
+	add({ start = start, uses = allUses, skins = allSkins })
+	for _, info in table.clone(uiSent) do
+		table.insert(list, info)
+		spread("ui")
+	end
+	if #list &gt; 0 then
+		add({ ui = list })
+	end
+	list = {}
+	local parts = table.clone(order)
+	for _, part in parts do
+		if world[part] then
+			table.insert(list, world[part].info)
+			spread("world")
+		end
+	end
+	for _, lamp in lamps do
+		table.insert(list, lamp.info)
+	end
+	effectList(list)
+	groundList(list)
+	if hub.lit then
+		table.insert(list, table.clone(hub.lit))
+	end
+	if #list &gt; 0 then
+		add({ world = list })
+	end
+	local t, extra, bends = now(), {}, {}
+	for part, bend in bending do
+		if bend.pose and world[part] then
+			bends[tostring(world[part].id)] = bend.pose
+		end
+	end
+	if next(bends) then
+		table.insert(extra, { t = t, ["do"] = "world.bend", to = bends })
+	end
+	table.insert(extra, { t = t, ["do"] = "menu", open = menuOpen })
+	for _, name in holding do
+		table.insert(extra, { t = t, ["do"] = "equip", name = name })
+	end
+	add({ log = extra })
+	flush(true)
+	remote:FireServer("keyed")
+end
+task.spawn(function()
+	while true do
+		task.wait(KEY_EVERY)
+		local ok, problem = pcall(sendKey)
+		if not ok then
+			trouble("key", problem)
+		end
+	end
+end)
+
+local frames, second, sample, cameraAt, worldAt, bodyAt = 0, os.clock(), 0, 0, 0, 0
+-- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
+-- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
+RunService.PreAnimation:Connect(function(dt: number)
+	hub.frameAt = os.clock()
+	frames += 1
+	if dt &gt; 0.1 then
+		log({ t = now(), ["do"] = "freeze", ms = math.round(dt * 1000) })
+	end
+	guard("world", scanWorld)
+	if RECORD_EFFECTS then
+		guard("effects", sampleEffects)
+	end
+	local clock = os.clock()
+	-- Bodies are also looked at whenever other things are, and everything once more before it is sent: then what hangs on a body
+	-- fits it, and a recording that stops ends with everything at the same moment.
+	local leaving = clock - second &gt;= 1
+	local others = leaving or clock - worldAt &gt;= WORLD_EVERY
+	if leaving or clock - cameraAt &gt;= 1 / 30 then
+		cameraAt = clock
+		guard("camera", sampleCamera)
+	end
+	if clock - sample &gt;= SAMPLE then
+		sample = clock
+		guard("ui", lookAtUi)
+		guard("signs", sampleSigns)
+		if RECORD_INPUT then
+			guard("cursor", sampleCursor)
+			guard("presses", samplePresses)
+			guard("mouse", sampleMouse)
+		end
+		local current = workspace.CurrentCamera
+		if current and current.ViewportSize ~= viewport then
+			changeScreen(current.ViewportSize)
+		end
+	end
+	guard("uiRead", readUi)
+	if (others or clock - bodyAt &gt;= BODY_EVERY) and RECORD_PLAYERS then
+		bodyAt = clock
+		guard("bodies", sampleBodies)
+	end
+	if others then
+		worldAt = clock
+		guard("moving", sampleMoving)
+		if RECORD_PLAYERS then
+			guard("bends", sampleBends)
+		end
+		if RECORD_LIGHTING then
+			guard("lamps", sampleLamps)
+			guard("lighting", sampleLighting)
+		end
+	elseif told.left &gt; 0 and clock - worldAt &lt; 0.1 then
+		guard("moving", sampleMoving, true)
+	end
+	if leaving then
+		table.insert(hub.batch.stats, {
+			now(),
+			math.round(frames / (clock - second)),
+			math.round(Stats:GetTotalMemoryUsageMb()),
+			r2(hub.cost * 1000 / math.max(frames, 1)),
+			hub.sentBytes,
+		})
+		if now() &gt; 5 then -- joining always stutters
+			allFrames += frames
+			allSeconds += clock - second
+			facts.avgFps, facts.lowFps = r1(allFrames / allSeconds), math.min(facts.lowFps, math.round(frames / (clock - second)))
+			facts.memoryMb = math.max(facts.memoryMb, math.round(Stats:GetTotalMemoryUsageMb()))
+			if clock - lastFacts &gt;= 5 then
+				lastFacts = clock
+				hub.batch.facts = table.clone(facts)
+				if hub.timing then
+					log({ t = now(), ["do"] = "timing", jobs = hub.timing })
+					hub.timing = {}
+				end
+			end
+		end
+		hub.sentBytes = 0
+		frames, second, hub.cost = 0, clock, 0
+		task.spawn(send)
+	end
+end)
+</ProtectedString><token name="RunContext">2</token></Properties><Item class="ModuleScript" referent="RCommon"><Properties><string name="Name">Common</string><ProtectedString name="Source">--!strict
+-- What every part of the recorder uses: the settings, the clock, the batch that is being filled, and how names are kept out.
+local Players = game:GetService("Players")
+local EncodingService = game:GetService("EncodingService")
+
+local root = script.Parent.Parent
+local remote = root:WaitForChild("Send") :: RemoteEvent
+local gameEvent = root:WaitForChild("GameEvent") :: BindableEvent
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- What to record. Each can be changed without touching this file, by an attribute with the same name on the
+-- Rohog folder.
+local function setting(name: string, usual: any): any
+	local value = root:GetAttribute(name)
+	return if value == nil then usual else value
+end
+local RECORD_WORLD = setting("RecordWorld", true) -- parts, models, ground
+local RECORD_LIGHTING = setting("RecordLighting", true) -- sun, sky, fog, effects and lamps
+local RECORD_EFFECTS = setting("RecordEffects", true) -- beams, trails, outlines and particles
+local RECORD_SIGNS = setting("RecordSigns", true) -- screens fixed to parts
+local RECORD_UI = setting("RecordUi", true) -- the player's screen, and labels that float over things
+local RECORD_INPUT = setting("RecordInput", true) -- taps, keys and cursor
+local RECORD_ERRORS = setting("RecordErrors", true) -- what went wrong in the game's own scripts on this device
+local RECORD_PLAYERS = setting("RecordPlayers", true) -- players, characters and anything with bones
+local WORLD_EVERY = 1 / setting("WorldRate", 3) -- seconds between looks at what moves
+local BODY_EVERY = 1 / setting("PlayerRate", 10) -- the same for how players' bodies move
+
+local SAMPLE = 0.1 -- seconds between UI and cursor samples
+local WORLD_LIMIT = setting("WorldLimit", 12000) -- most parts to save
+local MOVING_LIMIT = 100 -- most parts whose movement is noted in one frame
+local MESH_POINTS = 40000 -- largest code-built mesh to copy
+local SLICE = 24000 -- bytes per message when a shape is sent
+local SLICE_WAIT = 0.4 -- seconds between those messages, so a phone's connection stays free
+local UI_BUDGET = 0.0015 -- seconds a frame for reading UI that changed
+-- A part tells when the game changes it. These rounds, a few parts each frame, catch what doesn't tell: what physics moves
+-- (loose), and now and then everything else.
+local PER_FRAME = { loose = 50, places = 40, looks = 20, unseen = 25 }
+local BODY_RANGE = 300 -- studs from the camera in which bodies are followed
+local BEND_LIMIT = 40 -- most bending models followed at once
+local BEND_RANGE = 150
+local SIGN_RANGE = 300 -- how near a sign must be to be saved, in studs
+local SCAN_HOME: Instance? = workspace.CurrentCamera -- where hidden copies are measured
+local SAVE_TIME = 0.0015 -- seconds per frame spent saving new parts
+
+local KEY_EVERY = 60 -- seconds between full pictures. The game server keeps the last one that covers a whole replay.
+
+-- Numbers about the whole session, while everything else only covers its end.
+local facts = { avgFps = 60, lowFps = 1000, memoryMb = 0, errors = 0, recorderErrors = 0, group = "unknown" }
+
+-- The server picks who is recorded, and picks nobody while Rohog can't be reached.
+do
+	local picked = false
+	remote.OnClientEvent:Connect(function(what: string, group: any)
+		if what == "start" then
+			picked = true
+		elseif what == "group" then
+			facts.group = group -- new, returning or spender
+		end
+	end)
+	remote:FireServer("ready")
+	while not picked do
+		task.wait(0.05)
+	end
+end
+
+local started = os.clock()
+
+type Batch = { ui: { any }, world: { any }, skins: { any }, uses: { any }, log: { any }, stats: { any }, camera: { any }, facts: any? }
+local function newBatch(): Batch
+	return { ui = {}, world = {}, skins = {}, uses = {}, log = {}, stats = {}, camera = {} }
+end
+-- What more than one part of the recorder changes. rank is how much the thing being read matters (see want), frameAt when the
+-- frame being recorded began, cost the seconds this recorder took and sentBytes what the connection carried in the last second.
+local hub = {
+	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, sentBytes = 0,
+	changed = function(_object: Instance) end, -- see markUi
+	describeView = nil :: ((any) -&gt; any)?, lit = nil :: any,
+	timing = if root:GetAttribute("Timing") then {} else nil :: { [string]: { number } }?, -- see spent
+}
+
+local function now(): number
+	return math.floor((os.clock() - started) * 100 + 0.5) / 100
+end
+-- The camera and bodies must stay in step to look steady, so their times are finer.
+local function exactly(): number
+	return math.floor((hub.frameAt - started) * 1000 + 0.5) / 1000
+end
+
+local function r1(v: number): number
+	return math.floor(v * 10 + 0.5) / 10
+end
+local function r2(v: number): number
+	return math.floor(v * 100 + 0.5) / 100
+end
+local function r3(v: number): number
+	return math.floor(v * 1000 + 0.5) / 1000
+end
+local function hex(c: Color3): string
+	return "#" .. c:ToHex()
+end
+
+local function place(cframe: CFrame): { number }
+	local axis, angle = cframe:ToAxisAngle()
+	local s = math.sin(angle / 2)
+	local p = cframe.Position
+	return {
+		r2(p.X), r2(p.Y), r2(p.Z),
+		r3(axis.X * s), r3(axis.Y * s), r3(axis.Z * s), r3(math.cos(angle / 2)),
+	}
+end
+
+-- "rbxthumb" addresses can hold a player's user ID, so only the ones that name an asset are kept.
+local function isPerson(uri: string): boolean
+	local text = string.lower(uri)
+	return string.find(text, "avatar", 1, true) ~= nil
+		or string.find(text, "headshot", 1, true) ~= nil
+		or string.find(text, "userid", 1, true) ~= nil
+end
+local function assetId(uri: string): any
+	if uri == "" then
+		return nil
+	end
+	if string.sub(uri, 1, 8) == "rbxthumb" and not string.find(uri, "type=Asset&amp;", 1, true) or isPerson(uri) then
+		return "other"
+	end
+	local id = string.match(uri, "^rbxassetid://(%d+)") or string.match(uri, "[?&amp;]id=(%d+)")
+		or string.match(uri, "^rbxasset://(textures/[%w_/]+)") -- one that comes with Roblox: the page draws its own
+	return if id then id else "other"
+end
+
+-- Pictures are read by the server script, once each. "i" marks a picture in the list of things to read.
+-- Each has a rank: 0 for what this player holds or wears, 1 for the screen, then by how small it looks from the camera.
+local function want(key: string, rank: number?)
+	table.insert(hub.wanted, key)
+	table.insert(hub.wantedRanks, rank or hub.rank)
+end
+local function ask() -- the server for what is wanted
+	if #hub.wanted &gt; 0 then
+		remote:FireServer("ask", hub.wanted, hub.wantedRanks)
+		hub.wanted, hub.wantedRanks = {}, {}
+	end
+end
+local pictureSeen: { [string]: number } = {}
+local function pictureId(uri: string): any
+	local id = assetId(uri)
+	if tonumber(id) and hub.rank &lt; (pictureSeen[id] or math.huge) / 4 then -- again when it matters much more now
+		pictureSeen[id] = hub.rank
+		want("i" .. id)
+	end
+	return id
+end
+
+local function log(entry: any)
+	table.insert(hub.batch.log, entry)
+end
+
+local nextId = 0
+local function newId(): number
+	nextId += 1
+	return nextId
+end
+
+-- Where rich text changes color: { letter number, "#color", ... }, with "" for back to the label's own color.
+local function inksOf(text: string): { any }?
+	local inks: { any } = {}
+	local open: { string } = {}
+	local letters, at = 0, 1
+	while at &lt;= #text do
+		local from, to, tag = string.find(text, "^&lt;([^&gt;]*)&gt;", at)
+		if from and to and tag then
+			if string.find(tag, "^font") then
+				local ink = string.match(tag, "color%s*=%s*[\"'](#%x%x%x%x%x%x)")
+				local r, g, b = string.match(tag, "color%s*=%s*[\"']rgb%((%d+),%s*(%d+),%s*(%d+)%)")
+				if r and g and b then
+					ink = hex(Color3.fromRGB(tonumber(r) :: number, tonumber(g) :: number, tonumber(b) :: number))
+				end
+				table.insert(open, ink or open[#open] or "")
+				table.insert(inks, letters)
+				table.insert(inks, open[#open])
+			elseif tag == "/font" then
+				table.remove(open)
+				table.insert(inks, letters)
+				table.insert(inks, open[#open] or "")
+			elseif string.find(tag, "^br") then
+				letters += 1
+			end
+			at = to + 1
+		else
+			local _, last = string.find(text, "^&amp;%a+;", at)
+			if not last then
+				_, last = string.find(text, "^[%z\1-\127\194-\244][\128-\191]*", at)
+			end
+			letters += 1
+			at = (last or at) + 1
+		end
+	end
+	return if #inks &gt; 0 then inks else nil
+end
+-- The other looks of rich text, the same way: { letter number, "b i u s z28 w700 k#000000:2", ... }, with "" for none.
+local function stylesOf(text: string): { any }?
+	local LOOKS: { [string]: string } = { b = "b", i = "i", u = "u", s = "s" }
+	local styles: { any } = {}
+	local open: { { tag: string, look: string } } = {}
+	local letters, at = 0, 1
+	local function mark()
+		local words = {}
+		for _, one in open do
+			if one.look ~= "" then
+				table.insert(words, one.look)
+			end
+		end
+		table.insert(styles, letters)
+		table.insert(styles, table.concat(words, " "))
+	end
+	while at &lt;= #text do
+		local from, to, tag = string.find(text, "^&lt;([^&gt;]*)&gt;", at)
+		if from and to and tag then
+			local name = string.match(tag, "^/?(%a+)") or ""
+			if string.sub(tag, 1, 1) == "/" then
+				for i = #open, 1, -1 do
+					if open[i].tag == name then
+						local look = table.remove(open, i)
+						if look and look.look ~= "" then
+							mark()
+						end
+						break
+					end
+				end
+			elseif name == "br" then
+				letters += 1
+			else
+				local look = LOOKS[name] or ""
+				if name == "font" then
+					local size = string.match(tag, "size%s*=%s*[\"'](%d+)")
+					local weight = string.match(tag, "weight%s*=%s*[\"'](%d+)")
+					look = (if size then "z" .. size else "") .. (if weight then " w" .. weight else "")
+				elseif name == "stroke" then
+					local color = string.match(tag, "color%s*=%s*[\"'](#%x%x%x%x%x%x)")
+					look = "k" .. (color or "#000000") .. ":" .. (string.match(tag, "thickness%s*=%s*[\"']([%d%.]+)") or "1")
+				end
+				table.insert(open, { tag = name, look = look })
+				if look ~= "" then
+					mark()
+				end
+			end
+			at = to + 1
+		else
+			local _, last = string.find(text, "^&amp;%a+;", at)
+			if not last then
+				_, last = string.find(text, "^[%z\1-\127\194-\244][\128-\191]*", at)
+			end
+			letters += 1
+			at = (last or at) + 1
+		end
+	end
+	return if #styles &gt; 0 then styles else nil
+end
+
+-- Recordings never say who played. Names and user IDs on screen become "You" or "Player 2".
+local people: { { names: { string }, label: string } } = {}
+local numbered = 1 -- people who got a number so far, the recorded player included
+local strangers: { [string]: string } = {} -- names on leaderboards of people who aren't in the server, and what they are called instead
+local function meet(other: Player)
+	local names = { string.lower(other.DisplayName), string.lower(other.Name) }
+	if #names[1] &lt; #names[2] then
+		names[1], names[2] = names[2], names[1] -- the longest first, because one can be a piece of the other
+	end
+	if other.UserId &gt; 9999 then
+		table.insert(names, tostring(other.UserId))
+	end
+	local label: string? = if other == player then "You" else strangers[names[2]] or strangers[names[1]]
+	if not label then
+		numbered += 1
+		label = "Player " .. numbered
+	end
+	table.insert(people, { names = names, label = label :: string })
+end
+meet(player)
+for _, other in Players:GetPlayers() do
+	if other ~= player then
+		meet(other)
+	end
+end
+Players.PlayerAdded:Connect(meet)
+
+local HIDDEN = "•••"
+-- how: nothing for most text. "exact" hides everyone who is or was in the server, but nothing that merely looks like a username.
+-- "board" does the same, for whole words only: hideNames looks at what is left.
+local function clean(text: string, how: string?): string
+	local joined = if how == "exact" then "%w" else "[%w_]" -- code often makes keys such as "save_" .. player.Name
+	for _, person in people do
+		for _, name in person.names do
+			if #name &gt;= 3 then
+				local low = string.lower(text)
+				local from, to = string.find(low, name, 1, true)
+				while from and to do
+					local next = to + 1
+					-- Whole words only, so a player called "Ann" doesn't change "Cannon".
+					if not string.find(string.sub(low, from - 1, from - 1), joined) or from == 1 then
+						if not string.find(string.sub(low, to + 1, to + 1), joined) then
+							text = string.sub(text, 1, from - 1) .. person.label .. string.sub(text, to + 1)
+							low = string.lower(text)
+							next = from + #person.label
+						end
+					end
+					from, to = string.find(low, name, next, true)
+				end
+			end
+		end
+	end
+	-- "@someone", "some_one" and "someone1234" look like usernames, whoever they belong to.
+	if not how then
+		text = string.gsub(text, "@[%w_]+", HIDDEN)
+		text = string.gsub(text, "[%w_]+", function(word: string): string?
+			local shaped = string.find(word, "^%w+_%w+$") or string.find(word, "^%a%a%a%w*%d%d%d+$")
+			return if #word &lt;= 20 and shaped then HIDDEN else nil
+		end)
+	end
+	return if #text &gt; 400 then string.sub(text, 1, utf8.offset(text, 0, 400) - 1) else text
+end
+
+-- Leaderboards also name people who aren't in the server, and nothing says which words are names. So on a leaderboard every word
+-- counts as one, apart from numbers, symbols and the words below. Whoever it is becomes "Player 7", the same everywhere.
+local function set(words: string): { [string]: boolean }
+	local all = {}
+	for word in string.gmatch(words, "%S+") do
+		all[word] = true
+	end
+	return all
+end
+local HEADERS = set("name names player players user users username you loading empty none nobody anonymous unknown n/a")
+local WORDS = set([[a add ago all alltime and are at back best biggest board boards bonus by cash claim close coin coins combo crystals current
+	daily damage day days deaths distance donated donations donators donors earned experience fastest feet first friend friends game games gems
+	gift global gold here high highest highscore highscores hour hours in invite is join kd kill kills km last leader leaderboard leaderboards
+	leaders left level levels local longest lvl m match max meters mi miles min minute minutes money month monthly more most mph my next no of
+	on online page place played playtime points pos position power prev previous prize pts rank ranking rankings ranks rebirth rebirths record
+	records refresh reset resets reward rewards robux round rounds score scoreboard scores sec second seconds server session size speed stage
+	stages stars stat stats streak strength studs team teams the this time times to today top total trade trophies trophy up updates updating
+	value view vs wave waves week weekly weight win winner winners wins won world worth xp year yesterday your]])
+local UNITS = set("k m b t q qa qi qd qn sx sp o oc n no d dc ud dd td st nd rd th s h w y x ms mb sec secs min mins hr hrs km cm ft mi mph pm am pts xp")
+-- Labels that only hold somebody's name, by what the game calls them. There only HEADERS aren't names.
+local NAME_LABELS = set("name who user player username displayname playername nametag namelabel nametext playerlabel playertext usernamelabel usertext plrname")
+local function holdsName(object: Instance): boolean
+	for _, one in { object, object.Parent :: any } do
+		if one and NAME_LABELS[(string.gsub(string.lower(one.Name), "[^%a]", ""))] then
+			return true
+		end
+	end
+	return false
+end
+
+local function wordKind(word: string, sure: boolean): string -- "name", "number" or "word"
+	local core = string.gsub(word, "\240[\128-\191][\128-\191][\128-\191]", "") -- emoji
+	core = string.gsub(core, "\226[\128-\191][\128-\191]", "") -- dashes, stars, arrows
+	core = string.gsub(core, "\239\184[\128-\191]", "")
+	core = string.lower(string.match(core, "^[^%w\128-\255]*(.-)[^%w\128-\255]*$") or "")
+	if core == "" then
+		return "word"
+	elseif HEADERS[core] or not sure and WORDS[core] then
+		return "word"
+	elseif string.find(core, "^x?%d") and not string.find(core, "[\128-\255]") then
+		for unit in string.gmatch(string.gsub(core, "^x", ""), "%a+") do
+			if not UNITS[unit] then
+				return "name"
+			end
+		end
+		return "number"
+	end
+	return "name"
+end
+
+local function stranger(name: string): string
+	local key = string.lower((string.gsub(name, "@", "")))
+	if not strangers[key] then
+		numbered += 1
+		strangers[key] = "Player " .. numbered
+	end
+	return strangers[key]
+end
+
+local function hideNames(text: string, sure: boolean): string
+	if sure and string.find(text, "^%s*%d%d%d+%s*$") then
+		return stranger(string.match(text, "%d+") or "") -- somebody whose name is a number
+	elseif not string.find(text, "[%a\128-\255]") then
+		return text
+	end
+	local out, at = {}, 1
+	local first: any, last = nil, 0
+	local function close() -- one name can be a few words
+		if not first then
+			return
+		end
+		local start = first :: number
+		local before, name, behind = string.match(string.sub(text, start, last), "^([^%w\128-\255@]*)(.-)([:;,|%-]*)$")
+		table.insert(out, string.sub(text, at, start - 1) .. (before or "") .. stranger(name or "") .. (behind or ""))
+		at, first = last + 1, nil
+	end
+	local ended = 0
+	for from: any, word: any, to: any in string.gmatch(text, "()(%S+)()") do
+		if string.find(string.sub(text, ended + 1, from - 1), "\n", 1, true) then
+			close()
+		end
+		ended = to - 1
+		local kind = wordKind(word, sure)
+		if kind == "number" then
+			close()
+		elseif kind == "name" then
+			first, last = first or from, to - 1
+		end
+	end
+	close()
+	return table.concat(out) .. string.sub(text, at)
+end
+
+-- Chat and name tags are hidden, apart from numbers. Set the attribute RohogPrivate on anything else
+-- to hide. A leaderboard is known by what the game calls it, or by its rows: a few of the same thing, each with a picture of a
+-- player in it. Something with only one such picture is a card. The pictures are never saved, because their address holds a user ID.
+local PRIVATE = { "chat", "message", "username", "displayname", "playername", "nametag" }
+local BOARD = { "leaderboard", "scoreboard", "playerlist", "highscore", "hiscore", "ranking", "topplayer", "toplist", "alltime" }
+local rows: { [Instance]: string } = {} -- "list" or "card"
+local function isRow(row: any, picture: any): boolean
+	for _, other in if row.Parent then row.Parent:GetChildren() else {} do
+		if other ~= row and other.ClassName == row.ClassName then
+			local twin = other:FindFirstChild(picture.Name, true)
+			if twin and twin.ClassName == picture.ClassName then
+				return true
+			end
+		end
+	end
+	return false
+end
+local FACES = set("photo avatar avatarimage headshot playerimage playericon playerphoto playerpicture playerthumbnail profilepicture profileimage pfp userimage usericon userthumbnail")
+local function noticePerson(object: any)
+	if not (object:IsA("ImageLabel") or object:IsA("ImageButton")) then
+		return
+	elseif not isPerson(object.Image) then
+		-- The picture often comes a moment after the text.
+		local name = string.gsub(string.lower(object.Name), "[^%a]", "")
+		if object.Image ~= "" or not FACES[name] then
+			return
+		end
+	end
+	local found: { any } = {}
+	local list = 0
+	local row = object.Parent
+	for level = 1, 3 do
+		if not row or not row:IsA("GuiObject") or #row:GetDescendants() &gt; 40 then
+			break
+		end
+		found[level] = row
+		if list == 0 and isRow(row, object) then
+			list = level
+		end
+		row = row.Parent
+	end
+	for level, one in found do
+		local kind = if level &lt;= list then "list" else "card"
+		if rows[one] ~= kind and rows[one] ~= "list" then
+			rows[one] = kind
+			for _, inside in one:GetDescendants() do
+				if inside:IsA("TextLabel") or inside:IsA("TextButton") then
+					hub.changed(inside) -- it may have been read before the picture came
+				end
+			end
+		end
+	end
+end
+local kinds: { [Instance]: string } = {}
+local function kindOf(object: Instance): string -- "hide", "board", "card" or "plain"
+	if not kinds[object] then
+		local kind = "plain"
+		local current: Instance? = object
+		while current and current ~= playerGui and current ~= workspace do
+			if current:GetAttribute("RohogPrivate") then
+				kind = "hide"
+				break
+			end
+			local name = string.gsub(string.lower(current.Name), "[^%a]", "")
+			for _, word in BOARD do
+				if string.find(name, word, 1, true) then
+					kind = "board"
+				end
+			end
+			for _, word in PRIVATE do
+				if kind == "plain" and string.find(name, word, 1, true) then
+					kind = "maybe" -- unless it turns out to be part of a leaderboard
+				end
+			end
+			current = current.Parent
+		end
+		kinds[object] = kind
+	end
+	if kinds[object] == "hide" or kinds[object] == "board" then
+		return kinds[object]
+	end
+	local row = object.Parent
+	for _ = 1, 3 do
+		if not row then
+			break
+		elseif rows[row] then
+			return if rows[row] == "list" then "board" else "card"
+		end
+		row = row.Parent
+	end
+	return if kinds[object] == "maybe" then "hide" else "plain"
+end
+local function hidePeople(text: string): string
+	return (string.gsub(text, "%S+", function(word: string): string?
+		return if string.find(word, "^[%+%-#$x/%(]*%d[%d%.,:/]*%a?%a?[%)%.]?$") or not string.find(word, "[%w\128-\255]")
+			then nil
+			else HIDDEN
+	end))
+end
+
+-- What goes wrong in here is noted and counted, and never stops the game.
+local problems = 0
+local function trouble(where: string, problem: any)
+	facts.recorderErrors += 1
+	if problems &lt; 20 then
+		problems += 1
+		log({ t = now(), ["do"] = "recorder.error", where = where, message = clean(string.sub(tostring(problem), 1, 200)) })
+	end
+end
+
+-- For tests: how often each job ran, its milliseconds in all, and its longest.
+local function spent(name: string, took: number)
+	hub.cost += took
+	if hub.timing then
+		local sum = hub.timing[name] or { 0, 0, 0 }
+		hub.timing[name] = { sum[1] + 1, sum[2] + took * 1000, math.max(sum[3], took * 1000) }
+	end
+end
+
+-- What goes wrong in the game's own scripts on this device: when, in which script, on which line, and what it said.
+-- The same line failing again within one batch (about a second) only raises count, so a script that fails every frame
+-- stays one short row a second and the replay still shows how long it went on. facts.errors counts every one.
+local ERROR_PLACES = 10 -- most different failing lines in one batch
+local ERROR_NEW = 20 -- most lines that never failed before at once. One more every batch.
+local ERROR_TEXT = 200 -- longest message, in characters
+local ownPath = root:GetFullName() .. "."
+local failed: { [string]: any } = {}
+local failedIn: any, failedPlaces = nil, 0
+local failedBefore: { [string]: boolean } = {}
+local newAllowed = ERROR_NEW
+
+local function shorten(text: string, most: number): string
+	local stop = if #text &gt; most then utf8.offset(text, most + 1) else nil
+	return if stop then string.sub(text, 1, stop - 1) .. "…" else text
+end
+
+local function noteError(message: string, trace: string, source: any)
+	if string.sub(trace, 1, #ownPath) == ownPath or string.sub(message, 1, #ownPath) == ownPath or (source and source:IsDescendantOf(root)) then
+		return -- Rohog's own are counted in trouble
+	end
+	facts.errors += 1
+	if not RECORD_ERRORS then
+		return
+	end
+	if failedIn ~= hub.batch then
+		failed, failedIn, failedPlaces = {}, hub.batch, 0
+		newAllowed = math.min(ERROR_NEW, newAllowed + 1)
+	end
+	local place = if trace ~= "" then trace else message
+	local known = failed[place]
+	if known then
+		known.count += 1
+		return
+	elseif failedPlaces &gt;= ERROR_PLACES then
+		return
+	elseif not failedBefore[place] then
+		if newAllowed &lt; 1 then
+			return
+		end
+		newAllowed -= 1
+		failedBefore[place] = true
+	end
+	failedPlaces += 1
+	-- Messages usually begin with the script and line: "Workspace.Shop.ShopButton:42: attempt to index nil".
+	message = string.sub(message, 1, 2000)
+	local path, line, said = string.match(message, "^(.-):(%d+): (.*)$")
+	if not path or not string.find(trace, path, 1, true) then
+		said = message
+		path, line = string.match(trace, "^([^\n]-), line (%d+)")
+		if not path then
+			path, line = string.match(trace, "\n([^\n]-), line (%d+)")
+		end
+	end
+	local name = if path then string.match(path, "([^%.]+)$") else nil
+	-- A script's own name can have dots in it.
+	local real = if source then source.Name else nil
+	if real and (not path or string.sub(path, -#real) == real) then
+		name = real
+	end
+	-- Only names of people who are or were here are hidden: hiding what merely looks like a username would hide words such as max_health.
+	local entry = {
+		t = now(),
+		["do"] = "error",
+		script = if name then shorten(clean(name, "exact"), 60) else nil,
+		line = if line then tonumber(line) else nil,
+		message = shorten((string.gsub(clean(said or message, "exact"), "%s+", " ")), ERROR_TEXT),
+		count = 1,
+	}
+	failed[place] = entry
+	log(entry)
+end
+game:GetService("ScriptContext").Error:Connect(function(message: string, trace: string, source: Instance?)
+	local before = os.clock()
+	local ok, problem = pcall(noteError, message, trace, source)
+	spent("error", os.clock() - before)
+	if not ok then
+		trouble("error", problem)
+	end
+end)
+
+local function pack(text: string): buffer
+	local plain = buffer.fromstring(text)
+	local ok, small = pcall(function()
+		return EncodingService:CompressBuffer(plain, Enum.CompressionAlgorithm.Zstd, 3)
+	end)
+	return if ok then small else plain
+end
+
+return {
+	ask = ask, hub = hub, remote = remote, gameEvent = gameEvent, player = player, playerGui = playerGui,
+	setting = setting, RECORD_WORLD = RECORD_WORLD, RECORD_LIGHTING = RECORD_LIGHTING, RECORD_EFFECTS = RECORD_EFFECTS, RECORD_SIGNS = RECORD_SIGNS, RECORD_UI = RECORD_UI,
+	RECORD_INPUT = RECORD_INPUT, RECORD_PLAYERS = RECORD_PLAYERS, RECORD_ERRORS = RECORD_ERRORS, WORLD_EVERY = WORLD_EVERY, BODY_EVERY = BODY_EVERY, SAMPLE = SAMPLE, WORLD_LIMIT = WORLD_LIMIT,
+	MOVING_LIMIT = MOVING_LIMIT, MESH_POINTS = MESH_POINTS, SLICE = SLICE, SLICE_WAIT = SLICE_WAIT, UI_BUDGET = UI_BUDGET, PER_FRAME = PER_FRAME,
+	BODY_RANGE = BODY_RANGE, BEND_LIMIT = BEND_LIMIT, BEND_RANGE = BEND_RANGE, SIGN_RANGE = SIGN_RANGE, SCAN_HOME = SCAN_HOME, SAVE_TIME = SAVE_TIME,
+	facts = facts, KEY_EVERY = KEY_EVERY, started = started, now = now, exactly = exactly, r1 = r1,
+	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,
+	want = want, pictureId = pictureId, newBatch = newBatch, log = log, trouble = trouble, newId = newId,
+	clean = clean, hideNames = hideNames, holdsName = holdsName, rows = rows, noticePerson = noticePerson, kinds = kinds, kindOf = kindOf, hidePeople = hidePeople,
+	place = place, pack = pack, spent = spent,
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RShapes"><Properties><string name="Name">Shapes</string><ProtectedString name="Source">--!strict
+-- The shapes of models. Each is read or measured once per game, and only sent when the server asks for it.
+local AssetService = game:GetService("AssetService")
+local EncodingService = game:GetService("EncodingService")
+local HttpService = game:GetService("HttpService")
+
+local Common = require(script.Parent.Common)
+local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
+local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
+local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
+
+-- Shapes go by a key made from their content, so every session and every player agrees on it.
+-- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
+type Shape = { content: any, part: BasePart?, data: buffer?, rank: number? }
+local shapes: { [string]: Shape } = {}
+local allUses: { any } = {}
+local function use(id: any, key: string)
+	table.insert(hub.batch.uses, { id, key })
+	table.insert(allUses, { id, key })
+end
+local function hash(text: string): string
+	local raw = EncodingService:ComputeStringHash(text, Enum.HashAlgorithm.Sha256)
+	return (string.gsub(string.sub(raw, 1, 12), ".", function(c)
+		return string.format("%02x", string.byte(c))
+	end))
+end
+local meshSent: { [any]: number } = {}
+local function wantMesh(id: any): any
+	if id and id ~= "other" and hub.rank &lt; (meshSent[id] or math.huge) / 4 then
+		meshSent[id] = hub.rank
+		want(id)
+	end
+	return id
+end
+
+-- Models a game builds in code have no asset ID, so their shape is read once and saved.
+-- Copies share the same content, which is how they are told apart.
+local built: { [string]: { { content: any, id: string } } } = {}
+local readQueue: { { id: string, content: any, rank: number } } = {}
+local function builtMesh(part: any): string
+	local ok, size = pcall(function()
+		return tostring(part.MeshSize)
+	end)
+	local shelf = if ok then size else ""
+	built[shelf] = built[shelf] or {}
+	for _, one in built[shelf] do
+		if one.content == part.MeshContent then
+			return one.id
+		end
+	end
+	local id = "m" .. newId()
+	table.insert(built[shelf], { content = part.MeshContent, id = id })
+	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
+	return id
+end
+
+-- Long reads are spread over frames.
+local sliceAt = 0
+local function breathe()
+	if os.clock() - sliceAt &gt; 0.0015 then
+		task.wait()
+		sliceAt = os.clock()
+	end
+end
+
+local function openMesh(content: any): any
+	local mesh = if content.SourceType == Enum.ContentSourceType.Object
+		then content.Object
+		else AssetService:CreateEditableMeshAsync(content)
+	return mesh or error("no memory for this model")
+end
+local function closeMesh(mesh: any, content: any)
+	if content.SourceType ~= Enum.ContentSourceType.Object then
+		mesh:Destroy()
+	end
+end
+
+-- A short summary of a model: its counts, plus points and colours picked evenly from all over it.
+-- Enough to tell models apart without reading every point.
+local function meshKey(mesh: any): string
+	local PICKS = 64
+	local vertices, faces = mesh:GetVertices(), mesh:GetFaces()
+	if #vertices == 0 or #vertices &gt; MESH_POINTS then
+		error("too many points")
+	end
+	local out: { any } = { #vertices, #faces, #mesh:GetBones() }
+	for i = 1, #vertices, math.max(1, #vertices // PICKS) do
+		local p = mesh:GetPosition(vertices[i])
+		for _, value in { p.X, p.Y, p.Z } do
+			table.insert(out, string.format("%d", math.floor(value * 1000 + 0.5)))
+		end
+	end
+	for i = 1, #faces, math.max(1, #faces // PICKS) do
+		local color = mesh:GetFaceColors(faces[i])[1]
+		table.insert(out, if color then hex(mesh:GetColor(color) or Color3.new(1, 1, 1)) else "-")
+	end
+	return "m" .. hash(table.concat(out, ","))
+end
+
+-- Reads many points, colors or corners of a model in one go. A Roblox that can't do that yet reads them one by one.
+local function readAll(mesh: any, ids: { number }, one: (id: number) -&gt; any): ({ any }, { any }?)
+	if #ids == 0 then
+		return {}, nil
+	end
+	local ok, values, more = pcall(mesh.BatchGetValues, mesh, ids)
+	if ok and values then
+		return values, more
+	end
+	local out = {}
+	for i, id in ids do
+		out[i] = one(id)
+	end
+	return out, nil
+end
+local function readCorners(mesh: any, kind: string, faces: { number }, one: (face: number) -&gt; any): { any }
+	local ok, corners = pcall(function()
+		return mesh:BatchGetFaceAttributes((Enum :: any).MeshAttribute[kind], faces)
+	end)
+	if ok and corners then
+		return corners
+	end
+	local out = {}
+	for i, face in faces do
+		out[i] = one(face)
+	end
+	return out
+end
+local function readMesh(mesh: any): any
+	sliceAt = os.clock()
+	local vertices = mesh:GetVertices()
+	local out: any = { points = {}, faces = {} }
+	local index, palette, colorAt, faceColors = {}, {}, {}, {}
+	local colorName: { [number]: string } = {}
+	local ids = mesh:GetColors()
+	local shades, alphas = readAll(mesh, ids, function(id)
+		return mesh:GetColor(id)
+	end)
+	for i, id in ids do
+		local alpha = (if alphas then alphas[i] else mesh:GetColorAlpha(id)) or 1
+		colorName[id] = hex(shades[i] or Color3.new(1, 1, 1)) .. if alpha &lt; 0.995 then string.format("%02x", math.round(alpha * 255)) else ""
+	end
+	local function colorIndex(color: number?): number
+		local text = if color then colorName[color] or "#ffffff" else "#ffffff"
+		if not colorAt[text] then
+			table.insert(palette, text)
+			colorAt[text] = #palette - 1
+		end
+		return colorAt[text]
+	end
+	local places = readAll(mesh, vertices, function(id)
+		return mesh:GetPosition(id)
+	end)
+	for i, vertex in vertices do
+		index[vertex] = i - 1
+		local p = places[i]
+		table.insert(out.points, r3(p.X))
+		table.insert(out.points, r3(p.Y))
+		table.insert(out.points, r3(p.Z))
+		breathe()
+	end
+	local list = mesh:GetFaces()
+	local corners = readCorners(mesh, "Vertex", list, function(face)
+		return mesh:GetFaceVertices(face)
+	end)
+	local tints = readCorners(mesh, "Color", list, function(face)
+		return mesh:GetFaceColors(face)
+	end)
+	for at, around in corners do
+		local colors = tints[at] or {}
+		for i = 2, #around - 1 do
+			for _, corner in { 1, i, i + 1 } do
+				table.insert(out.faces, index[around[corner]])
+				table.insert(faceColors, colorIndex(colors[corner]))
+			end
+		end
+		breathe()
+	end
+	if #palette &gt; 1 or palette[1] ~= "#ffffff" then
+		out.palette, out.faceColors = palette, faceColors
+	end
+	local bones = mesh:GetBones()
+	if #bones &gt; 0 then
+		local order = {}
+		out.bones, out.joints, out.weights = {}, {}, {}
+		for i, bone in bones do
+			order[bone] = i - 1
+			table.insert(out.bones, { name = clean(mesh:GetBoneName(bone)), at = place(mesh:GetBoneCFrame(bone)) })
+		end
+		for _, vertex in vertices do
+			local joints, weights = mesh:GetVertexBones(vertex), mesh:GetVertexBoneWeights(vertex)
+			for k = 1, 4 do
+				table.insert(out.joints, if joints[k] then order[joints[k]] or 0 else 0)
+				table.insert(out.weights, if joints[k] then r2(weights[k] or 0) else 0)
+			end
+			breathe()
+		end
+	end
+	return out
+end
+
+-- Many models can't be read, so their shape is measured: rays from six sides, once per model,
+-- against a hidden copy. Every ray gives a depth, and the replay rebuilds a solid from them.
+local SCAN = 20 -- rays along each edge
+local scanIds: { [string]: number } = {}
+local AXES = { { "X", "Y", "Z" }, { "Y", "X", "Z" }, { "Z", "X", "Y" } }
+
+local function bonesOf(part: Instance): { Bone }
+	local list: { Bone } = {}
+	for _, object in part:GetDescendants() do
+		if object:IsA("Bone") then
+			table.insert(list, object)
+		end
+	end
+	return list
+end
+
+-- With `soon` false, the measuring waits until reading the real shape has failed.
+local spare: { [string]: () -&gt; () } = {}
+local function wantScan(part: any, mesh: string?, soon: boolean): number?
+	local s = part.Size
+	local key = mesh or string.format("%s %.1f %.1f %.1f", part.Name, s.X, s.Y, s.Z)
+	if not scanIds[key] then
+		scanIds[key] = newId()
+		local rank = hub.rank
+		local function ask()
+			-- Models without an ID can change when the game is updated, so the version is part of the key.
+			local own = if mesh and string.sub(mesh, 1, 1) ~= "m"
+				then mesh
+				else string.format("%d %s %.3f %.3f %.3f", game.PlaceVersion, part.Name, s.X, s.Y, s.Z)
+			local shape = "s" .. hash(own)
+			shapes[shape] = { content = nil, part = part }
+			use(scanIds[key], shape)
+			-- The server only asks for this if it can't read the real shape itself.
+			want(if own == mesh then shape .. "|" .. mesh else shape, rank)
+		end
+		if soon then
+			ask()
+		else
+			spare[key] = ask
+		end
+	end
+	return scanIds[key]
+end
+
+local function scanShape(copy: BasePart): any
+	-- The copy gets exact collisions, whatever the game chose. Works for meshes built in code too.
+	if copy:IsA("MeshPart") and copy.CollisionFidelity ~= Enum.CollisionFidelity.PreciseConvexDecomposition then
+		local ok, exact = pcall(function()
+			return AssetService:CreateMeshPartAsync(copy.MeshContent, {
+				CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+			})
+		end)
+		if ok then
+			exact.Size = copy.Size
+			copy:Destroy()
+			copy = exact
+		end
+	end
+	if (copy :: any).CollisionFidelity == Enum.CollisionFidelity.Box then
+		copy:Destroy()
+		error("a plain box")
+	end
+	local room = Instance.new("WorldModel")
+	room.Name, copy.Transparency = "RohogScan", 1
+	copy.Anchored, copy.CanQuery, copy.CanCollide, copy.CFrame = true, true, true, CFrame.identity
+	copy.Parent = room
+	room.Parent = SCAN_HOME
+	local size, out, hits, began = copy.Size, table.create(SCAN * SCAN * 6), 0, os.clock()
+	for _, axis in AXES do
+		for _, side in { -1, 1 } do
+			for row = 0, SCAN - 1 do
+				if os.clock() - began &gt; 0.001 then
+					task.wait()
+					began = os.clock()
+				end
+				for column = 0, SCAN - 1 do
+					local at: any, way: any = { X = 0, Y = 0, Z = 0 }, { X = 0, Y = 0, Z = 0 }
+					local depth = (size :: any)[axis[1]]
+					at[axis[1]], way[axis[1]] = side * (depth / 2 + 0.05), -side * (depth + 0.1)
+					at[axis[2]] = ((row + 0.5) / SCAN - 0.5) * (size :: any)[axis[2]]
+					at[axis[3]] = ((column + 0.5) / SCAN - 0.5) * (size :: any)[axis[3]]
+					local hit = room:Raycast(Vector3.new(at.X, at.Y, at.Z), Vector3.new(way.X, way.Y, way.Z))
+					local value = 4095 -- nothing there
+					if hit then
+						hits += 1
+						value = math.clamp(math.round((hit.Distance - 0.05) / depth * 4000), 0, 4000)
+					end
+					table.insert(out, string.char(48 + value // 64, 48 + value % 64))
+				end
+			end
+		end
+	end
+	room:Destroy()
+	if hits == 0 then
+		error("nothing to measure")
+	end
+	return { n = SCAN, depth = table.concat(out) }
+end
+
+-- Names each new model, one at a time.
+task.spawn(function()
+	while true do
+		local first = 1
+		for index, one in readQueue do
+			if one.rank &lt; readQueue[first].rank then
+				first = index
+			end
+		end
+		local read = table.remove(readQueue, first)
+		if read then
+			local ok, problem = pcall(function()
+				local mesh = openMesh(read.content)
+				local fine, key = pcall(meshKey, mesh)
+				closeMesh(mesh, read.content)
+				if not fine then
+					error(key, 0)
+				end
+				shapes[key] = { content = read.content, part = nil, rank = read.rank }
+				use(read.id, key)
+				want(key, read.rank)
+				if read.rank &lt; 6 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+					askNow()
+				end
+			end)
+			if not ok then
+				if spare[read.id] then
+					spare[read.id]()
+				end
+				trouble("model", problem)
+			end
+			spare[read.id] = nil
+		end
+		task.wait(if read then 0 else 0.1)
+	end
+end)
+
+-- Sends the shapes the server asked for, slowly, in small slices.
+local asked: { string } = {}
+remote.OnClientEvent:Connect(function(what: string, key: any)
+	if what == "send" and shapes[key] then
+		table.insert(asked, key)
+	end
+end)
+task.spawn(function()
+	while true do
+		-- What matters most on screen goes first.
+		local first = 1
+		for index, other in asked do
+			if (shapes[other].rank or 50) &lt; (shapes[asked[first]].rank or 50) then
+				first = index
+			end
+		end
+		local key = table.remove(asked, first)
+		if key then
+			local shape = shapes[key]
+			local ok, problem = pcall(function()
+				local out: any
+				if shape.data then
+					out = nil
+				elseif shape.part then
+					local copy = shape.part:Clone()
+					copy:ClearAllChildren()
+					out = scanShape(copy)
+				else
+					local mesh = openMesh(shape.content)
+					local fine, result = pcall(readMesh, mesh)
+					closeMesh(mesh, shape.content)
+					if not fine then
+						error(result, 0)
+					end
+					out = result
+				end
+				local data = shape.data or pack(HttpService:JSONEncode(out))
+				local size = buffer.len(data)
+				local count = math.ceil(size / SLICE)
+				for i = 1, count do
+					local length = math.min(SLICE, size - (i - 1) * SLICE)
+					local slice = buffer.create(length)
+					buffer.copy(slice, 0, data, (i - 1) * SLICE, length)
+					hub.sentBytes += length
+					remote:FireServer("shape", key, i, count, slice)
+					task.wait(SLICE_WAIT * length / SLICE)
+				end
+			end)
+			if not ok then
+				remote:FireServer("shape", key, 0)
+				trouble("shape", problem)
+			end
+		end
+		task.wait(if key then 0 else 0.1)
+	end
+end)
+
+return {
+	shapes = shapes, allUses = allUses, wantMesh = wantMesh, builtMesh = builtMesh, bonesOf = bonesOf, wantScan = wantScan,
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RScreen"><Properties><string name="Name">Screen</string><ProtectedString name="Source">--!strict
+-- The player's screen, labels and signs in the world, and what the player presses.
+local UserInputService = game:GetService("UserInputService")
+local AssetService = game:GetService("AssetService")
+local EncodingService = game:GetService("EncodingService")
+local GuiService = game:GetService("GuiService")
+
+local Common = require(script.Parent.Common)
+local hub, playerGui, setting, RECORD_SIGNS, RECORD_UI, UI_BUDGET, started = Common.hub, Common.playerGui, Common.setting, Common.RECORD_SIGNS, Common.RECORD_UI, Common.UI_BUDGET, Common.started
+local now, r1, r2, r3, hex, inksOf, stylesOf = Common.now, Common.r1, Common.r2, Common.r3, Common.hex, Common.inksOf, Common.stylesOf
+local want, pictureId, log, trouble, newId, clean, rows = Common.want, Common.pictureId, Common.log, Common.trouble, Common.newId, Common.clean, Common.rows
+local noticePerson, kinds, kindOf, hidePeople, place, spent = Common.noticePerson, Common.kinds, Common.kindOf, Common.hidePeople, Common.place, Common.spent
+local Shapes = require(script.Parent.Shapes)
+local shapes = Shapes.shapes
+
+local uiIds: { [Instance]: number } = {}
+local uiSent: { [Instance]: any } = {}
+local uiDirty: { [Instance]: boolean } = {}
+local uiSpots: { [Instance]: { any } } = {} -- where each one was at the last look, while the rest of it is still being read
+local uiLinks: { [Instance]: { RBXScriptConnection } } = {}
+local lastFired: { id: number, at: number }? = nil
+
+-- Signs and labels in the world. Each waits until it has a size, then is sent like other UI.
+-- A billboard's pixels change with distance, so its boxes are saved as if it were 200 pixels tall. What a game gave in
+-- pixels (text sizes, outlines, offsets) keeps its size however far away the billboard is. That is saved in pixels, and px says so.
+type Sign = { best: number, on: number?, checked: number, px: boolean? }
+local signs: { [Instance]: Sign } = {}
+local signOf: { [Instance]: Instance } = {}
+
+local function signSpot(layer: any): (BasePart?, Attachment?)
+	local target = layer.Adornee or layer.Parent
+	if target and target:IsA("Attachment") then
+		return if target.Parent and target.Parent:IsA("BasePart") then target.Parent else nil, target
+	elseif target and target:IsA("Model") then
+		return target.PrimaryPart, nil
+	end
+	return if target and target:IsA("BasePart") then target else nil, nil
+end
+
+local function uiParent(object: Instance): Instance?
+	local parent = object.Parent
+	while parent and parent ~= playerGui and not parent:IsA("GuiBase2d") do
+		parent = parent.Parent
+	end
+	return if parent ~= playerGui then parent else nil
+end
+
+local uiScales: { [Instance]: number } = {} -- kept for one look
+local function scaleOf(object: Instance): number
+	if object == playerGui or object == game then
+		return 1
+	end
+	local known = uiScales[object]
+	if not known then
+		local ui, parent = object:FindFirstChildOfClass("UIScale"), object.Parent
+		known = (if ui then ui.Scale else 1) * (if parent then scaleOf(parent) else 1)
+		uiScales[object] = known
+	end
+	return known
+end
+
+-- 3D models shown inside UI, filled in once the world part of this script has loaded.
+local views: { [Instance]: any } = {}
+
+-- A floating sign is drawn as if it were 200 pixels tall, whatever its size on screen is right now.
+local function zoomOf(layer: any): number
+	local height = layer.AbsoluteSize.Y
+	return if layer:IsA("BillboardGui") and height &gt; 0 then 200 / height else 1
+end
+
+local function describeSign(layer: any): any
+	local sign = signs[layer]
+	local zoom = zoomOf(layer)
+	local part, attachment = signSpot(layer)
+	local info: any = {
+		type = "sign",
+		name = clean(layer.Name),
+		on = sign.on,
+		box = { 0, 0, r1(layer.AbsoluteSize.X * zoom), r1(layer.AbsoluteSize.Y * zoom) },
+		hidden = not layer.Enabled or part == nil,
+		flat = layer.ZIndexBehavior == Enum.ZIndexBehavior.Global,
+		top = layer.AlwaysOnTop,
+		far = layer.MaxDistance,
+	}
+	if layer.LightInfluence &gt; 0 then
+		info.light = r2(layer.LightInfluence)
+	end
+	if layer.Brightness ~= 1 then
+		info.bright = r2(layer.Brightness)
+	end
+	if layer:IsA("SurfaceGui") then
+		info.face = layer.Face.Value
+		return info
+	end
+	info.type = "label"
+	local size, shift, world = layer.Size, layer.StudsOffset, layer.StudsOffsetWorldSpace
+	if part then
+		shift += layer.ExtentsOffset * part.Size / 2
+		world += layer.ExtentsOffsetWorldSpace * part.Size / 2
+	end
+	if attachment then
+		world += attachment.Position
+	end
+	if sign.px then
+		info.px = true
+	end
+	if layer.ClipsDescendants then
+		info.clip = true
+	end
+	if layer.SizeOffset ~= Vector2.zero then
+		info.lean = { r2(layer.SizeOffset.X), r2(layer.SizeOffset.Y) }
+	end
+	info.size = { r2(size.X.Scale), size.X.Offset, r2(size.Y.Scale), size.Y.Offset }
+	info.shift = { r2(shift.X), r2(shift.Y), r2(shift.Z) }
+	info.spot = { r2(world.X), r2(world.Y), r2(world.Z) }
+	return info
+end
+
+-- Every step of a gradient's colors, then of how solid it is.
+local function inkOf(gradient: UIGradient): (string, string)
+	local colors, fades = {}, {}
+	for _, point in gradient.Color.Keypoints do
+		table.insert(colors, r3(point.Time) .. " " .. hex(point.Value))
+	end
+	for _, point in gradient.Transparency.Keypoints do
+		table.insert(fades, r3(point.Time) .. " " .. r2(1 - point.Value))
+	end
+	return table.concat(colors, " "), table.concat(fades, " ")
+end
+
+-- Beside a phone's notch and under its home bar the game still draws, but Camera.ViewportSize, places of UI and touches all leave
+-- that out. A recording counts from the corner of the whole screen, as does the camera's FieldOfView. Only a ScreenGui
+-- can tell where that corner is, so an empty one is there for a frame, on touch screens only.
+local notch = Vector2.zero
+local function corner(): Vector2 -- what to add to a place
+	return GuiService:GetGuiInset() + notch
+end
+local function wholeScreen(viewport: Vector2): Vector2
+	if not UserInputService.TouchEnabled then
+		return viewport
+	end
+	local probe = Instance.new("ScreenGui")
+	probe.Name = "RohogScreenSize"
+	probe.ResetOnSpawn = false
+	probe.ScreenInsets = Enum.ScreenInsets.None
+	probe:SetAttribute("Rohog", true)
+	probe.Parent = playerGui
+	task.wait()
+	local at, size = probe.AbsolutePosition, probe.AbsoluteSize
+	probe:Destroy()
+	if size.X &lt; viewport.X or size.Y &lt; viewport.Y then
+		return viewport -- not laid out
+	end
+	local was = notch
+	notch = -at - GuiService:GetGuiInset()
+	if notch ~= was then
+		for object in uiIds do
+			if object:IsA("ScreenGui") then
+				uiDirty[object] = true
+			end
+		end
+	end
+	return size
+end
+
+local drawn: any = {} -- pictures a game draws with its own code, see further down
+local function describeUi(object: Instance): any
+	if signs[object] then
+		return describeSign(object)
+	end
+	if object:IsA("ScreenGui") then
+		local inset = corner()
+		return {
+			type = "layer",
+			name = clean(object.Name),
+			box = {
+				r1(object.AbsolutePosition.X + inset.X),
+				r1(object.AbsolutePosition.Y + inset.Y),
+				r1(object.AbsoluteSize.X),
+				r1(object.AbsoluteSize.Y),
+			},
+			order = object.DisplayOrder,
+			hidden = not object.Enabled,
+			flat = object.ZIndexBehavior == Enum.ZIndexBehavior.Global,
+		}
+	end
+	local gui = object :: GuiObject
+	local parent = uiParent(object)
+	local spot, base = uiSpots[object], if parent then uiSpots[parent] else nil
+	local origin = if base then base[1] elseif parent then (parent :: any).AbsolutePosition else Vector2.zero
+	if parent and parent:IsA("ScrollingFrame") then -- where it is on the paper, so scrolling changes one number and not every child
+		origin -= if base then base[3] else parent.CanvasPosition
+	end
+	local layer = signOf[object]
+	local zoom = if layer then zoomOf(layer) else 1
+	local px = layer and signs[layer].px
+	local at, size = ((if spot then spot[1] else gui.AbsolutePosition) - origin) * zoom, (if spot then spot[2] else gui.AbsoluteSize) * zoom
+	local fill = 1 - gui.BackgroundTransparency
+	local info: any = {
+		type = "frame",
+		-- Rows are often called after the player they are about.
+		name = if rows[gui] == "list" or kindOf(gui) == "board" then gui.ClassName else clean(gui.Name),
+		box = { r1(at.X), r1(at.Y), r1(size.X), r1(size.Y) },
+		z = gui.ZIndex,
+		hidden = not gui.Visible,
+	}
+	if gui.Rotation ~= 0 then
+		info.turn = r1(gui.Rotation)
+	end
+	if gui.ClipsDescendants then
+		info.clip = true
+	end
+	local grow = scaleOf(gui)
+	local scale = grow * (if px then 1 else zoom)
+	if px and parent and not parent:FindFirstChildWhichIsA("UILayout") then
+		local put, big, hold = gui.Position, gui.Size, gui.AnchorPoint
+		local wide, tall = big.X.Offset * grow, big.Y.Offset * grow
+		local left, top = put.X.Offset * grow - hold.X * wide, put.Y.Offset * grow - hold.Y * tall
+		if wide ~= 0 or tall ~= 0 or left ~= 0 or top ~= 0 then
+			info.fix = { r1(left), r1(top), r1(wide), r1(tall) }
+			info.box = { r1(at.X - left * zoom), r1(at.Y - top * zoom), r1(size.X - wide * zoom), r1(size.Y - tall * zoom) }
+		end
+	end
+	if fill &gt; 0.01 then
+		info.fill = hex(gui.BackgroundColor3)
+		if fill &lt; 0.995 then
+			info.fillAlpha = r2(fill)
+		end
+	end
+	for _, child in gui:GetChildren() do
+		if child:IsA("UICorner") then
+			local radius = child.CornerRadius
+			if px then
+				info.corner = if radius.Offset ~= 0 then r1(radius.Offset * scale) else nil
+				info.round = if radius.Scale ~= 0 then r2(radius.Scale) else nil
+			else
+				info.corner = r1(radius.Scale * math.min(size.X, size.Y) + radius.Offset * scale)
+			end
+		elseif child:IsA("UIStroke") and child.Enabled and child.Transparency &lt; 0.99 then
+			local onText = child.ApplyStrokeMode == Enum.ApplyStrokeMode.Contextual
+				and (gui:IsA("TextLabel") or gui:IsA("TextButton"))
+			local thick = child.Thickness * scale
+			if onText and (gui :: any).RichText then -- Roblox leaves out the scale of what rich text sits in, only here
+				local own = gui:FindFirstChildOfClass("UIScale")
+				thick = child.Thickness * (if own then own.Scale else 1) * (if px then 1 else zoom)
+			end
+			if (child :: any).StrokeSizingMode == Enum.StrokeSizingMode.ScaledSize then
+				thick = child.Thickness * (if onText then (gui :: any).TextBounds.Y * zoom else math.min(size.X, size.Y))
+				info.grows = if px then true else nil -- unlike other outlines on a billboard, it shrinks along
+			end
+			local line: { any } = { hex(child.Color), r1(thick), r2(1 - child.Transparency) }
+			local place = if onText then "Outer" else (child :: any).BorderStrokePosition.Name
+			local join = if child.LineJoinMode == Enum.LineJoinMode.Round then 0 elseif child.LineJoinMode == Enum.LineJoinMode.Bevel then 1 else 2
+			if place ~= "Outer" or join &gt; 0 then
+				line[4] = if place == "Inner" then -1 elseif place == "Center" then 0 else 1
+				line[5] = if join &gt; 0 then join else nil
+			end
+			if onText then
+				info.textStroke = line
+			else
+				local key = if not info.stroke then "stroke" elseif not info.stroke2 then "stroke2" else "stroke3"
+				info[key] = line
+				local ink = child:FindFirstChildOfClass("UIGradient")
+				if ink and ink.Enabled and key == "stroke" then
+					local colors, fades = inkOf(ink)
+					info.strokeInk = table.concat({ tostring(r1(ink.Rotation)), colors, fades, tostring(r3(ink.Offset.X)), tostring(r3(ink.Offset.Y)) }, "|")
+				end
+			end
+		elseif child:IsA("UIGradient") and child.Enabled then
+			local points = child.Color.Keypoints
+			info.gradient = { hex(points[1].Value), hex(points[#points].Value), r1(child.Rotation) }
+			-- All the steps, when two colours don't tell the whole story.
+			local clear = child.Transparency.Keypoints
+			local faded = false
+			for _, point in clear do
+				faded = faded or point.Value &gt; 0.005
+			end
+			if #points &gt; 2 or faded or child.Offset ~= Vector2.zero then
+				local colors, fades = inkOf(child)
+				info.blend = { colors, fades, r3(child.Offset.X), r3(child.Offset.Y) }
+			end
+		end
+	end
+	if gui.BorderSizePixel &gt; 0 and fill &gt; 0.01 and not info.corner then
+		info.border = { hex(gui.BorderColor3), gui.BorderSizePixel, if gui.BorderMode == Enum.BorderMode.Outline then 1 elseif gui.BorderMode == Enum.BorderMode.Middle then 0 else -1 }
+	end
+	if gui:IsA("TextLabel") or gui:IsA("TextButton") or gui:IsA("TextBox") then
+		info.type = if gui:IsA("TextBox") then "input" elseif gui:IsA("TextButton") then "button" else "text"
+		local text = if gui:IsA("TextBox") then string.rep("*", math.min(#gui.Text, 40)) else gui.ContentText
+		local ink = gui.TextColor3
+		if gui:IsA("TextBox") and gui.Text == "" then
+			text, ink = gui.PlaceholderText, gui.PlaceholderColor3
+		end
+		if text ~= "" and gui.TextTransparency &lt; 0.99 then
+			local kind = kindOf(gui)
+			local someone = kind ~= "plain" and Common.holdsName(gui)
+			if kind == "board" or kind == "card" and someone then
+				text = Common.hideNames(clean(text, "board"), someone)
+			else
+				text = clean(text)
+			end
+			info.text = if kind == "hide" then hidePeople(text) else text
+			info.color = hex(ink)
+			if kind == "board" or kind == "card" then
+				info.names = true -- other players' names can be in it
+			end
+			info.textSize = r1(gui.TextSize * scale)
+			if gui.TextTransparency &gt; 0.01 then
+				info.textAlpha = r2(1 - gui.TextTransparency)
+			end
+			if gui.TextScaled then
+				info.fit = true
+			end
+			if gui.TextWrapped then
+				info.wrap = true
+			end
+			info.weight = gui.FontFace.Weight.Value
+			info.font = string.match(gui.FontFace.Family, "([%w_]+)%.json$") or string.match(gui.FontFace.Family, "%d+$")
+			if gui.FontFace.Style == Enum.FontStyle.Italic then
+				info.italic = true
+			end
+			if gui:IsA("TextLabel") and gui.RichText and info.text == gui.ContentText then
+				info.inks = inksOf(gui.Text)
+				info.styles = stylesOf(gui.Text)
+			end
+			-- How large the words came out. It settles the size of text that fits its box, and the width where the font isn't known.
+			if info.text == (gui :: any).ContentText or gui:IsA("TextBox") and gui.Text == "" then
+				local bounds = gui.TextBounds
+				local by = if px and not gui.TextScaled then 1 else zoom
+				info.bounds = { r1(bounds.X * by), r1(bounds.Y * by) }
+			end
+			local pad = gui:FindFirstChildOfClass("UIPadding")
+			if pad then
+				local function side(d: UDim, along: number): number
+					return r1(d.Scale * along * (if px then 1 / zoom else 1) + d.Offset * scale)
+				end
+				info.pad = { side(pad.PaddingLeft, size.X), side(pad.PaddingTop, size.Y), side(pad.PaddingRight, size.X), side(pad.PaddingBottom, size.Y) }
+			end
+			if gui.LineHeight ~= 1 then
+				info.lineHeight = r2(gui.LineHeight)
+			end
+			if gui.TextTruncate ~= Enum.TextTruncate.None then
+				info.cut = true
+			end
+			if gui.MaxVisibleGraphemes &gt;= 0 then
+				info.letters = gui.MaxVisibleGraphemes
+			end
+			if gui.TextStrokeTransparency &lt; 0.99 then
+				info.edge = { hex(gui.TextStrokeColor3), r2(1 - gui.TextStrokeTransparency) }
+			end
+			info.align = gui.TextXAlignment.Name
+			info.valign = gui.TextYAlignment.Name
+		end
+	elseif gui:IsA("ImageLabel") or gui:IsA("ImageButton") then
+		info.type = if gui:IsA("ImageButton") then "button" else "image"
+		local id = pictureId(gui.Image)
+		if drawn.of and id == nil and gui.ImageContent.SourceType == Enum.ContentSourceType.Opaque then
+			id = drawn.of(gui)
+		end
+		local live = id == nil and gui.ImageContent.SourceType ~= Enum.ContentSourceType.None -- the replay leaves it out
+		if gui.ImageTransparency &lt; 0.99 and (id ~= nil or live) then
+			info.image = id or "live"
+			info.imageAlpha = r2(1 - gui.ImageTransparency)
+			info.tint = hex(gui.ImageColor3)
+			info.mode = gui.ScaleType.Name
+			if gui.ResampleMode == Enum.ResamplerMode.Pixelated then
+				info.pixel = true
+			end
+			if gui.ImageRectSize ~= Vector2.zero then
+				local offset, area = gui.ImageRectOffset, gui.ImageRectSize
+				info.crop = { offset.X, offset.Y, area.X, area.Y }
+			end
+			if gui.ScaleType == Enum.ScaleType.Tile then
+				local tile = gui.TileSize
+				info.tile = { r1(tile.X.Scale * size.X + tile.X.Offset * grow * zoom), r1(tile.Y.Scale * size.Y + tile.Y.Offset * grow * zoom) }
+			end
+			if gui.ScaleType == Enum.ScaleType.Slice then
+				local slice = gui.SliceCenter
+				info.slice = { slice.Min.X, slice.Min.Y, slice.Max.X, slice.Max.Y, r2(gui.SliceScale * scale) }
+			end
+		end
+	elseif gui:IsA("ViewportFrame") then
+		info.type = "view3d"
+		if hub.describeView then
+			views[gui] = views[gui] or hub.describeView(gui)
+			info.view = views[gui]
+		end
+	elseif gui:IsA("ScrollingFrame") then
+		info.type = "scroll"
+		local on = gui.CanvasPosition
+		if on ~= Vector2.zero then
+			info.scroll = { r1(on.X * zoom), r1(on.Y * zoom) }
+		end
+		local canvas, window, thick = gui.AbsoluteCanvasSize, gui.AbsoluteWindowSize, gui.ScrollBarThickness
+		if gui.ScrollingEnabled and thick &gt; 0 and gui.ScrollBarImageTransparency &lt; 0.99 and (canvas.X &gt; window.X + 0.5 or canvas.Y &gt; window.Y + 0.5) then
+			info.bar = { r1(thick * grow * zoom), r1(canvas.X * zoom), r1(canvas.Y * zoom), r1(window.X * zoom), r1(window.Y * zoom), if gui.VerticalScrollBarPosition == Enum.VerticalScrollBarPosition.Left then -1 else 1 }
+			if gui.ScrollBarImageColor3 ~= Color3.new(1, 1, 1) then
+				info.barInk = hex(gui.ScrollBarImageColor3)
+			end
+			if gui.ScrollBarImageTransparency &gt; 0.01 then
+				info.barAlpha = r2(1 - gui.ScrollBarImageTransparency)
+			end
+		end
+	elseif gui:IsA("CanvasGroup") then
+		info.type = "group"
+		info.alpha = r2(1 - gui.GroupTransparency)
+		if gui.GroupColor3 ~= Color3.new(1, 1, 1) then
+			info.groupTint = hex(gui.GroupColor3)
+		end
+	end
+	return info
+end
+
+local function same(a: any, b: any): boolean
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+		return false
+	end
+	for index, value in a do
+		if value ~= b[index] then
+			return false
+		end
+	end
+	return true
+end
+
+-- A sign in the world changes size on screen with every step, so that isn't watched. When the game itself scales or resizes
+-- something on one, all that is inside it changes too.
+local function markUi(object: Instance, inside: boolean?)
+	if inside then
+		if signOf[object] then
+			for _, child in object:GetDescendants() do
+				if uiIds[child] then
+					uiDirty[child] = true
+				end
+			end
+		end
+		return
+	end
+	local layer = signOf[object] or object
+	if signs[layer] and signs[layer].best == 0 then
+		return
+	end
+	uiDirty[object] = true
+end
+
+hub.changed = markUi
+
+local function forgetUi(object: Instance)
+	local id = uiIds[object]
+	if id and uiSent[object] then
+		log({ t = now(), ["do"] = "ui.remove", id = id })
+	end
+	for _, link in uiLinks[object] or {} do
+		link:Disconnect()
+	end
+	uiLinks[object], uiIds[object], uiSent[object], uiDirty[object] = nil, nil, nil, nil
+	signs[object], signOf[object] = nil, nil
+	rows[object], kinds[object], views[object] = nil, nil, nil
+end
+
+local function watchUi(object: Instance)
+	if not RECORD_UI then
+		local layer = if object:IsA("LayerCollector") then object else object:FindFirstAncestorWhichIsA("LayerCollector")
+		if not RECORD_SIGNS or not layer or not layer:IsA("SurfaceGui") then
+			return
+		end
+	end
+	if object:IsA("LayerCollector") or object:IsA("GuiObject") then
+		local layer: Instance? = if object:IsA("LayerCollector")
+			then object
+			else object:FindFirstAncestorWhichIsA("LayerCollector")
+		if not layer or layer:GetAttribute("Rohog") then
+			return
+		end
+		if uiIds[object] then
+			markUi(object)
+			return
+		end
+		local inWorld = layer:IsA("BillboardGui") or layer:IsA("SurfaceGui")
+		if inWorld and object == layer then
+			signs[object] = { best = 0, checked = 0, px = layer:IsA("BillboardGui") and (layer.Size.X.Scale ~= 0 or layer.Size.Y.Scale ~= 0) }
+		elseif inWorld then
+			signOf[object] = layer
+		elseif not layer:IsA("ScreenGui") then
+			return
+		end
+		uiIds[object] = newId()
+		noticePerson(object)
+		local links = {
+			object.Changed:Connect(function(property: string)
+				if property == "Image" then
+					noticePerson(object)
+				elseif property == "CurrentCamera" then
+					views[object] = nil
+				end
+				if not inWorld or string.sub(property, 1, 8) ~= "Absolute" and property ~= "CurrentDistance" and property ~= "TextBounds" and property ~= "TextFits" then
+					markUi(object)
+					if inWorld and property == "Size" then
+						markUi(object, true)
+					end
+				end
+			end),
+		}
+		if object:IsA("GuiButton") then
+			table.insert(
+				links,
+				object.Activated:Connect(function()
+					lastFired = { id = uiIds[object], at = os.clock() }
+				end)
+			)
+		end
+		uiLinks[object] = links
+		markUi(object)
+	elseif object:IsA("UIBase") then
+		local function mark()
+			local parent = object.Parent
+			if parent and uiIds[parent] then
+				markUi(parent)
+				if object:IsA("UIScale") then
+					markUi(parent, true)
+				end
+			end
+		end
+		uiLinks[object] = { object.Changed:Connect(mark) }
+		mark()
+	end
+end
+
+local function sendUi(object: Instance, t: number)
+	local id = uiIds[object]
+	if not id or not (object:IsDescendantOf(playerGui) or object:IsDescendantOf(workspace)) then
+		return
+	end
+	local parent = uiParent(object)
+	if parent and not uiSent[parent] then
+		sendUi(parent, t)
+	end
+	local info = describeUi(object)
+	info["in"] = if parent and not signs[object] then uiIds[parent] else 0
+	local before = uiSent[object]
+	-- Far away, a sign is only a few pixels tall and can't be measured well, so its sizes stay as they were.
+	local layer: any = if signs[object] then object else signOf[object]
+	if before and layer and layer:IsA("BillboardGui") and layer.AbsoluteSize.Y &lt; signs[layer].best / 2 then
+		for _, key in { "box", "textSize", "corner" } do
+			if info[key] ~= nil and before[key] ~= nil then
+				info[key] = before[key]
+			end
+		end
+		for _, key in { "stroke", "textStroke" } do
+			if info[key] and before[key] then
+				info[key][2] = before[key][2]
+			end
+		end
+	end
+	-- Roblox also says text is smaller than it draws it there, so its height stays what it was from the closest look.
+	if before and before.bounds and info.bounds and info.fit and layer and layer:IsA("BillboardGui") and layer.AbsoluteSize.Y &lt; signs[layer].best then
+		local by = if info.text == before.text then 0 else before.bounds[2] / math.max(info.bounds[2], 1)
+		info.bounds = if by == 0 then before.bounds else { r1(info.bounds[1] * by), before.bounds[2] }
+	end
+	uiSent[object] = info
+	info.id, info.t = id, if before then before.t else t
+	if not before then
+		table.insert(hub.batch.ui, info)
+		return
+	end
+	local set, clear, changed = {}, {}, false
+	for key, value in info do
+		if not same(value, before[key]) then
+			set[key] = value
+			changed = true
+		end
+	end
+	for key in before do
+		if info[key] == nil then
+			table.insert(clear, key)
+			changed = true
+		end
+	end
+	if changed then
+		log({
+			t = t,
+			["do"] = "ui.change",
+			id = id,
+			set = if next(set) then set else nil,
+			clear = if #clear &gt; 0 then clear else nil,
+		})
+	end
+end
+
+-- A look at the UI. Where everything is that changed is noted at once, so a window that springs open fits together.
+-- Reading the rest is slower, so that is spread over the next frames. It all carries the time of the look.
+local lookAtUi, readUi
+do
+	local queue: { Instance } = {}
+	local at, since = 0, 0
+	local function note(object: any)
+		if not uiSpots[object] and object:IsA("GuiBase2d") then
+			uiSpots[object] = { object.AbsolutePosition, object.AbsoluteSize, if object:IsA("ScrollingFrame") then object.CanvasPosition else nil }
+		end
+	end
+	function lookAtUi()
+		if at &lt; #queue or next(uiDirty) == nil then
+			return -- the last look is still being read
+		end
+		since = now()
+		table.clear(uiScales)
+		for object in uiDirty do
+			table.insert(queue, object)
+			note(object)
+			local parent = uiParent(object)
+			if parent then
+				note(parent)
+			end
+			if object:IsA("GuiObject") then
+				scaleOf(object)
+			end
+		end
+		table.clear(uiDirty)
+	end
+	function readUi()
+		local started = os.clock()
+		while at &lt; #queue do
+			at += 1
+			sendUi(queue[at], since)
+			if at % 5 == 0 and os.clock() - started &gt; UI_BUDGET then
+				return
+			end
+		end
+		if at &gt; 0 then
+			at = 0
+			table.clear(queue)
+			table.clear(uiSpots)
+		end
+	end
+end
+
+local onBegan, onEnded, sampleCursor, samplePresses, sampleMouse
+do
+	local function topAt(x: number, y: number): number?
+		local ok, list = pcall(function()
+			return (playerGui :: any):GetGuiObjectsAtPosition(x, y)
+		end)
+		if ok then
+			for _, object in list do
+				if uiIds[object] then
+					return uiIds[object]
+				end
+			end
+		end
+		return nil
+	end
+
+	local pressing: { [any]: any } = {}
+	local function screenPoint(position: Vector3): { number }
+		local inset = corner()
+		return { math.round(position.X + inset.X), math.round(position.Y + inset.Y) }
+	end
+
+	local function isPress(input: InputObject): boolean
+		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+	end
+
+	function onBegan(input: InputObject, used: boolean)
+		if isPress(input) then
+			local key: any = if input.UserInputType == Enum.UserInputType.Touch then input else "mouse"
+			pressing[key] = {
+				t = now(),
+				["do"] = "press",
+				at = screenPoint(input.Position),
+				on = topAt(input.Position.X, input.Position.Y),
+				used = used,
+				began = os.clock(),
+				touch = if input.UserInputType == Enum.UserInputType.Touch then true else nil,
+				input = input,
+				path = {},
+			}
+		elseif input.UserInputType == Enum.UserInputType.Keyboard and not UserInputService:GetFocusedTextBox() then
+			log({ t = now(), ["do"] = "key", key = input.KeyCode.Name })
+		end
+	end
+
+	local function finishPress(key: any, input: InputObject?)
+		local press = pressing[key]
+		if not press then
+			return
+		end
+		pressing[key] = nil
+		local began = press.began
+		press.began, press.input, press.told = nil, nil, nil
+		if #press.path == 0 then
+			press.path = nil
+		end
+		press.held = r2(os.clock() - began)
+		if input then
+			local to = screenPoint(input.Position)
+			if math.abs(to[1] - press.at[1]) + math.abs(to[2] - press.at[2]) &gt; 12 then
+				press.to = to
+			end
+		end
+		-- Activated can arrive just after the release, so give it a moment.
+		task.delay(0.08, function()
+			local fired = lastFired
+			if fired and fired.at &gt;= began then
+				press.fired = fired.id
+				lastFired = nil
+			end
+			log(press)
+		end)
+	end
+
+	function onEnded(input: InputObject)
+		if isPress(input) then
+			finishPress(if input.UserInputType == Enum.UserInputType.Touch then input else "mouse", input)
+		elseif input.UserInputType == Enum.UserInputType.Keyboard and not UserInputService:GetFocusedTextBox() then
+			log({ t = now(), ["do"] = "key", key = input.KeyCode.Name, up = true })
+		end
+	end
+
+	local lastCursor = ""
+	function sampleCursor()
+		if UserInputService.MouseEnabled and UserInputService:GetLastInputType() ~= Enum.UserInputType.Touch then
+			local at = UserInputService:GetMouseLocation()
+			local x, y = math.round(at.X), math.round(at.Y)
+			local key = x .. "," .. y
+			if key ~= lastCursor then
+				lastCursor = key
+				log({ t = now(), ["do"] = "cursor", at = { x, y } })
+			end
+		end
+	end
+
+	-- Where fingers go while they are down. A press is written when it ends, so one that lasts is announced first,
+	-- in case the player leaves before it ends.
+	function samplePresses()
+		for _, press in pressing do
+			local held = os.clock() - press.began
+			if press.touch then
+				local at, path = screenPoint(press.input.Position), press.path
+				local last = path[#path] or { 0, press.at[1], press.at[2] }
+				if math.abs(at[1] - last[2]) + math.abs(at[2] - last[3]) &gt; 4 and #path &lt; 600 then
+					table.insert(path, { r2(held), at[1], at[2] })
+				end
+			end
+			if held &gt; 0.5 and not press.told then
+				press.told = true
+				log({ t = press.t, ["do"] = "down", at = press.at, touch = press.touch })
+			end
+		end
+	end
+
+	-- Whether the game hides, locks or changes the mouse.
+	local lastMouse = ""
+	function sampleMouse()
+		local behavior = UserInputService.MouseBehavior
+		local lock = if behavior == Enum.MouseBehavior.LockCenter
+			then "center"
+			elseif behavior == Enum.MouseBehavior.LockCurrentPosition then "here"
+			else nil
+		local shown, icon = UserInputService.MouseIconEnabled, pictureId(UserInputService.MouseIcon)
+		local key = `{lock} {shown} {icon}`
+		if key ~= lastMouse then
+			lastMouse = key
+			log({ t = now(), ["do"] = "mouse", lock = lock, shown = shown, icon = icon })
+		end
+	end
+end
+
+-- Pictures a game draws with its own code and then fixes with CreateDataModelContentAsync have no asset id. Each is read
+-- once and named after its pixels. They never change, unlike the ones a game keeps drawing on, which are left out.
+-- Anything private is left out too, and the server asks for one only when a second player has the very same picture.
+-- Off unless a developer sets RecordDrawnPictures: only they know that no picture of theirs shows a player's face or name.
+if setting("RecordDrawnPictures", false) then
+	local SIDE, MOST = 512, 100
+	local names: { [Instance]: { any } } = setmetatable({}, { __mode = "k" }) :: any
+	local seen: { { any } } = {} -- content, name (false when it can't be read)
+	local waiting: { Instance } = {}
+	function drawn.of(gui: any): string?
+		local content = gui.ImageContent
+		local last = names[gui]
+		if last and last[1] == content then
+			return last[2] or nil
+		end
+		if kindOf(gui) ~= "plain" then
+			return nil
+		end
+		for _, one in seen do
+			if one[1] == content then
+				names[gui] = one
+				return one[2] or nil
+			end
+		end
+		if #seen &lt; MOST and not table.find(waiting, gui) then
+			table.insert(waiting, gui)
+		end
+		return nil
+	end
+	local function read(gui: any, one: { any })
+		local image: any = AssetService:CreateEditableImageAsync(one[1])
+		if not image then
+			return
+		end
+		local began, size = os.clock(), image.Size
+		local fine, problem = pcall(function()
+			if math.max(size.X, size.Y) &gt; SIDE then
+				return
+			end
+			-- Width, height and the full size, then the pixels: the same as the server sends for other pictures.
+			local pixels = image:ReadPixelsBuffer(Vector2.zero, size)
+			local raw = buffer.create(8 + buffer.len(pixels))
+			for index, side in { size.X, size.Y, size.X, size.Y } do
+				buffer.writeu16(raw, index * 2 - 2, side)
+			end
+			buffer.copy(raw, 8, pixels)
+			spent("pictures", os.clock() - began)
+			task.wait()
+			began = os.clock()
+			local mark = EncodingService:ComputeBufferHash(raw, Enum.HashAlgorithm.Sha256)
+			local name = string.format("8%015d", (buffer.readu32(mark, 0) * 2 ^ 21 + buffer.readu32(mark, 4) // 2 ^ 11) % 1e15)
+			spent("pictures", os.clock() - began)
+			task.wait()
+			began = os.clock()
+			if not shapes["i" .. name] then
+				shapes["i" .. name] = { data = EncodingService:CompressBuffer(raw, Enum.CompressionAlgorithm.Zstd, 3) } :: any
+				want("i" .. name, 1)
+			end
+			one[2] = name
+			spent("pictures", os.clock() - began)
+		end)
+		image:Destroy()
+		if not fine then
+			error(problem, 0)
+		end
+	end
+	task.spawn(function()
+		while true do
+			local gui: any = table.remove(waiting, 1)
+			if gui and gui.Parent and gui.ImageContent.SourceType == Enum.ContentSourceType.Opaque then
+				local one: { any } = { gui.ImageContent, false }
+				local known = false
+				for _, other in seen do
+					known = known or other[1] == one[1]
+				end
+				if not known then
+					table.insert(seen, one)
+					local ok, problem = pcall(read, gui, one)
+					if not ok then
+						trouble("picture", problem)
+					end
+				end
+				markUi(gui)
+				for _, other in waiting do
+					markUi(other) -- it may be the same picture
+				end
+			end
+			task.wait(if gui then 0.1 else 0.5)
+		end
+	end)
+end
+
+return {
+	uiIds = uiIds, uiSent = uiSent, signs = signs, signSpot = signSpot, views = views, same = same,
+	wholeScreen = wholeScreen, markUi = markUi, forgetUi = forgetUi, watchUi = watchUi, lookAtUi = lookAtUi, readUi = readUi, onEnded = onEnded,
+	samplePresses = samplePresses, sampleMouse = sampleMouse, onBegan = onBegan, sampleCursor = sampleCursor,
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RWorld"><Properties><string name="Name">World</string><ProtectedString name="Source">--!strict
+-- Parts of the world: what is there, what moves and changes, and how bodies and models with bones move.
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+
+local Common = require(script.Parent.Common)
+local hub, player, RECORD_PLAYERS, WORLD_LIMIT, MOVING_LIMIT, PER_FRAME, BODY_RANGE = Common.hub, Common.player, Common.RECORD_PLAYERS, Common.WORLD_LIMIT, Common.MOVING_LIMIT, Common.PER_FRAME, Common.BODY_RANGE
+local BEND_LIMIT, BEND_RANGE, SIGN_RANGE, SAVE_TIME, now, exactly, r1 = Common.BEND_LIMIT, Common.BEND_RANGE, Common.SIGN_RANGE, Common.SAVE_TIME, Common.now, Common.exactly, Common.r1
+local r2, r3, hex, assetId, pictureId, log, trouble = Common.r2, Common.r3, Common.hex, Common.assetId, Common.pictureId, Common.log, Common.trouble
+local newId, clean, place = Common.newId, Common.clean, Common.place
+local Shapes = require(script.Parent.Shapes)
+local wantMesh, builtMesh, bonesOf, wantScan = Shapes.wantMesh, Shapes.builtMesh, Shapes.bonesOf, Shapes.wantScan
+local Screen = require(script.Parent.Screen)
+local uiIds, signs, signSpot, same, markUi = Screen.uiIds, Screen.signs, Screen.signSpot, Screen.same, Screen.markUi
+
+type Tracked = { id: number, limb: boolean, info: any, cframe: CFrame, size: Vector3, color: Color3, alpha: number, moved: number, rests: number?, loose: boolean?, spot: Vector3?, seen: CFrame?, tells: number? }
+local world: { [BasePart]: Tracked } = {}
+local order: { BasePart } = {}
+local moving: { [BasePart]: boolean } = {}
+local bending: { [BasePart]: { bones: { Bone }, last: string, pose: any } } = {} -- models with bones
+local waiting: { BasePart } = {}
+local unseen: { BasePart } = {} -- parts that are hidden for now. They are saved once they show.
+
+-- A part tells once that something about it changed, and is asked to tell again after it was looked at. So one that changes
+-- all the time costs no more than one that rests.
+local told = { links = {} :: { [BasePart]: RBXScriptConnection }, now = {} :: { [BasePart]: boolean }, loose = {} :: { BasePart }, at = 1, sweep = 1, waiting = 1, unseen = 1, near = 1, left = 0, far = 0, round = 0, before = 0 }
+function told.listen(part: BasePart)
+	if not told.links[part] then
+		-- Not Once: that never fires for a new Size.
+		told.links[part] = part.Changed:Connect(function()
+			local link = told.links[part]
+			if link then
+				link:Disconnect()
+			end
+			told.links[part] = nil
+			told.now[part] = true
+		end)
+	end
+end
+
+local cursor = 1
+local saved = 0
+
+-- Every player is drawn as the same default avatar. Only how each body part moves is saved,
+-- never its look: no skin, face, clothes, accessories or body shape IDs.
+local LIMBS: { [string]: boolean } = { Head = true, Torso = true, UpperTorso = true, LowerTorso = true }
+for _, side in { "Left", "Right" } do
+	for _, limb in { "UpperArm", "LowerArm", "Hand", "UpperLeg", "LowerLeg", "Foot", " Arm", " Leg" } do
+		LIMBS[side .. limb] = true
+	end
+end
+local bodies: { [Instance]: number } = {}
+-- up is the limb this one hangs from. pivot is where the joint sits in that limb, out is the same spot in this one.
+type Limb = { id: number, owner: Instance, up: BasePart?, pivot: Vector3, out: Vector3, last: string }
+local limbs: { [BasePart]: Limb } = {}
+
+-- Some games show a copy of a player, in an intro or a menu. It wears what a player wears, so it is drawn as the default avatar too.
+local copies: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+local function wears(model: Instance): { [string]: boolean }
+	local out: { [string]: boolean } = {}
+	for _, child: any in model:GetChildren() do
+		local id = if child:IsA("Shirt") then child.ShirtTemplate elseif child:IsA("Pants") then child.PantsTemplate elseif child:IsA("Accessory") then child.Name else ""
+		if id ~= "" then
+			out[id] = true
+		end
+	end
+	return out
+end
+local function isCopy(model: Instance): boolean
+	if copies[model] == nil then
+		local found = false
+		if model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildOfClass("AnimationController") then
+			local own = wears(model)
+			for _, each in Players:GetPlayers() do
+				for id in if each.Character then wears(each.Character) else {} do
+					found = found or own[id] == true
+				end
+			end
+		end
+		copies[model] = found
+	end
+	return copies[model]
+end
+
+local function characterOf(part: Instance): Instance?
+	local model: Instance? = part:FindFirstAncestorWhichIsA("Model")
+	while model and model ~= workspace do
+		if Players:GetPlayerFromCharacter(model :: Model) or Players:FindFirstChild(model.Name) or isCopy(model) then
+			return model
+		end
+		model = model:FindFirstAncestorWhichIsA("Model")
+	end
+	return nil
+end
+
+-- Pictures on the faces of a part. Most parts in a game share a few, so each is saved once.
+local skins: { [string]: number } = {}
+local allSkins: { any } = {}
+local function skinId(decal: any, bare: boolean?): (number?, string?)
+	local image = pictureId(decal.Texture)
+	if not image or decal.Transparency &gt; 0.98 and not bare then
+		return nil
+	end
+	local skin: any =
+		{ image = image, color = hex(decal.Color3), alpha = if bare then 1 else r2(1 - decal.Transparency), z = decal.ZIndex }
+	if decal:IsA("Texture") then
+		skin.tile = { r3(decal.StudsPerTileU), r3(decal.StudsPerTileV) }
+		skin.offset = { r2(decal.OffsetStudsU), r2(decal.OffsetStudsV) }
+	end
+	local key = HttpService:JSONEncode({
+		skin.image, skin.color, skin.alpha, skin.z, skin.tile or false, skin.offset or false,
+	})
+	if not skins[key] then
+		skins[key] = newId()
+		skin.id = skins[key]
+		table.insert(hub.batch.skins, skin)
+		table.insert(allSkins, skin)
+	end
+	return skins[key], key
+end
+
+-- How see-through a part is for this player. The camera hides the player's own body with a second number.
+local function hiddenBy(part: BasePart): number
+	return 1 - (1 - part.Transparency) * (1 - part.LocalTransparencyModifier)
+end
+
+-- A see-through part can still carry a picture, such as an arrow on the floor. How strong each picture is gets its own
+-- list, in the order of the part's skin, because games fade these in and out.
+local bare: { [BasePart]: { any } } = {}
+local function showsNothing(part: BasePart): boolean
+	if hiddenBy(part) &lt; 0.98 then
+		return false
+	end
+	if part:FindFirstChildWhichIsA("Decal") then
+		for _, child in part:GetChildren() do
+			if child:IsA("Decal") and child.Transparency &lt; 0.98 and child.Texture ~= "" then
+				return false
+			end
+		end
+	end
+	return true
+end
+local function strengths(decals: { any }): { number }
+	local out = {}
+	for _, decal in decals do
+		table.insert(out, math.round((1 - decal.Transparency) * 10) / 10)
+	end
+	return out
+end
+
+-- Some properties can't be read by a game's scripts. One that fails costs that detail, not the whole part.
+local function try(read: () -&gt; ())
+	local ok, problem = pcall(read)
+	if not ok then
+		trouble("detail", problem)
+	end
+end
+
+local function describe(part: BasePart): any
+	local info: any = { name = clean(part.Name), shape = "block" }
+	if part:IsA("MeshPart") then
+		info.shape = "mesh"
+		local content = part.MeshContent
+		if content.SourceType ~= Enum.ContentSourceType.Uri and content.SourceType ~= Enum.ContentSourceType.None then
+			info.mesh = builtMesh(part)
+			info.scan = wantScan(part, info.mesh, false)
+		else
+			info.mesh = wantMesh(assetId(part.MeshId))
+		end
+		info.texture = pictureId(part.TextureID)
+		info.bothSides = if part.DoubleSided then true else nil
+		local surface = part:FindFirstChildOfClass("SurfaceAppearance")
+		if surface then
+			try(function()
+				info.texture = pictureId((surface :: any).ColorMapContent.Uri or "") or info.texture
+			end)
+			try(function()
+				local tint = hex((surface :: any).Color)
+				if tint ~= "#ffffff" and info.texture then
+					info.tint = tint
+				end
+			end)
+		end
+		if not info.scan then
+			info.scan = wantScan(part, info.mesh, true)
+		end
+		local names = {}
+		for _, bone in bonesOf(part) do
+			table.insert(names, bone.Name)
+		end
+		info.bones = if #names &gt; 0 then names else nil
+	elseif part:IsA("Part") then
+		info.shape = string.lower(part.Shape.Name)
+		local special = part:FindFirstChildOfClass("SpecialMesh")
+		if special then
+			if special.MeshType == Enum.MeshType.FileMesh then
+				info.shape, info.mesh = "mesh", wantMesh(assetId(special.MeshId))
+				info.texture = pictureId(special.TextureId)
+				info.meshScale = { r3(special.Scale.X), r3(special.Scale.Y), r3(special.Scale.Z) }
+			elseif special.MeshType == Enum.MeshType.Sphere or special.MeshType == Enum.MeshType.Head then
+				info.shape = "ball"
+			end
+		end
+	elseif part:IsA("WedgePart") then
+		info.shape = "wedge"
+	elseif part:IsA("CornerWedgePart") then
+		info.shape = "cornerwedge"
+	elseif part:IsA("TrussPart") then
+		info.shape = "truss"
+	elseif part:IsA("UnionOperation") then
+		info.shape = "union"
+		info.scan = wantScan(part, nil, true)
+	end
+	if part.Material ~= Enum.Material.Plastic then
+		info.material = part.Material.Name
+	end
+	if part.Reflectance &gt; 0.005 then
+		info.shine = r2(part.Reflectance)
+	end
+	if not part.CastShadow then
+		info.noShadow = true
+	end
+	if part:IsA("Part") or part:IsA("WedgePart") then
+		-- Old-style studs and inlets, by face number.
+		for _, face in Enum.NormalId:GetEnumItems() do
+			local kind = (part :: any)[face.Name .. "Surface"]
+			if kind == Enum.SurfaceType.Studs or kind == Enum.SurfaceType.Inlet or kind == Enum.SurfaceType.Universal then
+				info.studs = info.studs or {}
+				table.insert(info.studs, face.Value)
+			end
+		end
+	end
+	if info.shape == "block" or info.shape == "wedge" or info.shape == "ball" or info.shape == "cylinder" then
+		-- In a fixed order, because the order of children changes between servers and equal parts should look equal.
+		local found: { { face: number, z: number, id: number, key: string, decal: any } } = {}
+		local clear = part:IsDescendantOf(workspace) and part.Transparency &gt;= 0.98
+		for _, child in part:GetChildren() do
+			if child:IsA("Decal") then
+				local id, key = skinId(child, clear)
+				if id and key then
+					table.insert(found, { face = child.Face.Value, z = child.ZIndex, id = id, key = key, decal = child })
+				end
+			end
+		end
+		table.sort(found, function(a, b)
+			if a.face ~= b.face then
+				return a.face &lt; b.face
+			elseif a.z ~= b.z then
+				return a.z &lt; b.z
+			end
+			return a.key &lt; b.key
+		end)
+		for _, one in found do
+			info.skin = info.skin or {}
+			table.insert(info.skin, one.face)
+			table.insert(info.skin, one.id)
+		end
+		if clear and #found &gt; 0 then
+			local decals = {}
+			for _, one in found do
+				table.insert(decals, one.decal)
+			end
+			bare[part], info.fade = decals, strengths(decals)
+		end
+	end
+	return info
+end
+
+-- Notes how much a part matters to this player first, so its model and pictures are saved in that order.
+local function describePart(part: BasePart): any
+	local camera, character = workspace.CurrentCamera, player.Character
+	if character and part:IsDescendantOf(character) then
+		hub.rank = 0
+	elseif camera and part:IsDescendantOf(workspace) then
+		hub.rank = 1 + ((part.Position - camera.CFrame.Position).Magnitude + 20) / math.max(part.Size.Magnitude, 0.1)
+	end
+	local ok, info = pcall(describe, part)
+	hub.rank = 1
+	return if ok then info else error(info, 0)
+end
+
+-- Characters are people, animals and enemies: anything with a Humanoid or bones.
+local function isCharacter(part: BasePart): boolean
+	if characterOf(part) or part:FindFirstChildWhichIsA("Bone", true) then
+		return true
+	end
+	local model = part:FindFirstAncestorWhichIsA("Model")
+	while model and model ~= workspace do
+		if model:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		model = model:FindFirstAncestorWhichIsA("Model")
+	end
+	return false
+end
+
+hub.describeView = function(frame: any): any
+	local VIEW_LIMIT = 80 -- most parts to save in one of these
+	local eye = frame.CurrentCamera
+	if not eye then
+		return nil
+	end
+	local view: any = {
+		eye = place(eye.CFrame), fov = r1(eye.FieldOfView), alpha = r2(1 - frame.ImageTransparency), tint = hex(frame.ImageColor3),
+		ambient = hex(frame.Ambient), light = hex(frame.LightColor), from = { r2(frame.LightDirection.X), r2(frame.LightDirection.Y), r2(frame.LightDirection.Z) },
+		parts = {},
+	}
+	for _, object in frame:GetDescendants() do
+		if #view.parts &gt;= VIEW_LIMIT then
+			break
+		elseif object:IsA("BasePart") and object.Transparency &lt; 0.98 then
+			-- A picture of a player is drawn as the default avatar too.
+			local model = object:FindFirstAncestorWhichIsA("Model")
+			local person = object:FindFirstAncestorWhichIsA("Accoutrement") ~= nil
+			while model and model ~= frame and not person do
+				person = model:FindFirstChildOfClass("Humanoid") ~= nil
+				model = model:FindFirstAncestorWhichIsA("Model")
+			end
+			if person and not LIMBS[object.Name] then
+				continue
+			end
+			local info: any = if person then { shape = "limb", limb = object.Name } else describePart(object)
+			info.color = if person then nil else hex(object.Color)
+			info.at, info.size = place(object.CFrame), { r2(object.Size.X), r2(object.Size.Y), r2(object.Size.Z) }
+			info.alpha = if object.Transparency &gt; 0.01 then r2(1 - object.Transparency) else nil
+			table.insert(view.parts, info)
+		end
+	end
+	return view
+end
+
+local function closeBy(at: Vector3): boolean
+	local camera = workspace.CurrentCamera
+	return camera ~= nil and (at - camera.CFrame.Position).Magnitude &lt; 150
+end
+local function savePart(part: BasePart, always: boolean?)
+	if world[part] or not part:IsDescendantOf(workspace) or saved &gt;= WORLD_LIMIT then
+		return
+	end
+	if part:IsA("Terrain") or not RECORD_PLAYERS and isCharacter(part) then
+		return
+	end
+	local owner = characterOf(part)
+	local limb = owner ~= nil and part.Parent == owner and LIMBS[part.Name] == true
+	if owner and part:FindFirstAncestorWhichIsA("Accoutrement") then
+		return
+	end
+	if not limb and not always and showsNothing(part) then
+		table.insert(unseen, part)
+		told.listen(part)
+		return
+	end
+	local id = newId()
+	saved += 1
+	local info: any
+	if limb and owner then
+		bodies[owner] = bodies[owner] or newId()
+		info = { shape = "limb", limb = part.Name, body = bodies[owner] }
+	else
+		info = describePart(part)
+		info.color = hex(part.Color)
+	end
+	info.id, info.t = id, now()
+	info.at = place(part.CFrame)
+	info.size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) }
+	local clear = hiddenBy(part)
+	if clear &gt; 0.01 then
+		info.alpha = r2(1 - clear)
+	end
+	local character = player.Character
+	if character and part:IsDescendantOf(character) then
+		info.me = true
+	end
+	table.insert(hub.batch.world, info)
+	world[part] =
+		{ id = id, limb = limb, info = info, cframe = part.CFrame, size = part.Size, color = part.Color, alpha = clear, moved = 0, spot = part.Position }
+	table.insert(order, part)
+	if not limb then
+		told.listen(part)
+		if not part.Anchored then
+			world[part].loose = true
+			table.insert(told.loose, part)
+		end
+	end
+	if info.bones then
+		bending[part] = { bones = bonesOf(part), last = "", pose = nil }
+	end
+	if limb then
+		limbs[part] = { id = id, owner = owner :: Instance, up = nil, pivot = Vector3.zero, out = Vector3.zero, last = "" }
+	elseif info.me or info.fade or not part.Anchored or closeBy(part.Position) then
+		-- What appears near the player often grows or drops into place, so it is watched for a moment.
+		moving[part] = true
+		world[part].moved = os.clock()
+	end
+end
+
+local function forgetPart(part: BasePart)
+	if told.links[part] then
+		told.links[part]:Disconnect()
+	end
+	told.links[part], told.now[part] = nil, nil
+	local tracked = world[part]
+	if tracked then
+		log({ t = now(), ["do"] = "world.remove", id = tracked.id })
+		world[part] = nil
+		moving[part], bending[part], limbs[part], bare[part] = nil, nil, nil, nil
+		saved -= 1
+	end
+end
+
+local function hasMoved(tracked: Tracked, cframe: CFrame): boolean
+	local before = tracked.cframe
+	return (before.Position - cframe.Position).Magnitude &gt; 0.04
+		or before.LookVector:Dot(cframe.LookVector) &lt; 0.9998
+		or before.UpVector:Dot(cframe.UpVector) &lt; 0.9998
+end
+
+-- Its color, how clear it is, and its size.
+local function sampleLook(part: BasePart, tracked: Tracked): boolean
+	local clear = hiddenBy(part)
+	if tracked.color == part.Color and tracked.alpha == clear and tracked.size == part.Size then
+		return false
+	end
+	tracked.color, tracked.alpha, tracked.size = part.Color, clear, part.Size
+	local set = {
+		color = if tracked.limb then nil else hex(part.Color),
+		alpha = r2(1 - clear),
+		size = { r2(part.Size.X), r2(part.Size.Y), r2(part.Size.Z) },
+	}
+	for key, value in set :: any do
+		tracked.info[key] = value
+	end
+	if set.alpha == 1 then
+		tracked.info.alpha = nil
+	end
+	log({ t = now(), ["do"] = "world.change", id = tracked.id, set = set })
+	return true
+end
+
+-- Every part is checked now and then. Parts that move join a short list checked every sample.
+local function wake(part: BasePart, tracked: Tracked)
+	if moving[part] or tracked.limb then
+		return
+	end
+	moving[part] = true
+	tracked.moved = os.clock()
+end
+local function scanWorld()
+	local began, away = os.clock(), nil :: any
+	local function note(part: BasePart, tracked: Tracked) -- where it is right now
+		tracked.cframe, tracked.spot, tracked.seen = part.CFrame, part.Position, part.CFrame
+		tracked.info.at = place(tracked.cframe)
+		away = away or {}
+		away[tostring(tracked.id)] = tracked.info.at
+	end
+	local function checkPlace(part: BasePart, tracked: Tracked)
+		if tracked.spot == part.Position or moving[part] or tracked.limb or not hasMoved(tracked, part.CFrame) then
+			return
+		end
+		local close, jump = closeBy(part.Position), (part.Position - tracked.cframe.Position).Magnitude &gt; 20
+		if close or closeBy(tracked.cframe.Position) then
+			wake(part, tracked)
+		end
+		if jump or not moving[part] then -- far away it isn't followed, and what jumps, such as from where a game keeps its spares, is noted at once
+			note(part, tracked)
+		end
+		-- What it belongs to is likely moving too: the other legs, the rest of a car.
+		local beside = if close and part.Parent and part.Parent ~= workspace then part.Parent:GetChildren() else {}
+		for index = 1, if #beside &lt;= 60 then #beside else 0 do
+			local other = world[beside[index] :: any]
+			if other then
+				wake(beside[index] :: any, other)
+			end
+		end
+	end
+	local looked = 0
+	for part in told.now do
+		looked += 1
+		if looked &gt; 100 then
+			break -- the rest is for the next frame
+		end
+		told.now[part] = nil
+		local tracked = world[part]
+		if tracked then
+			if not tracked.loose and not part.Anchored and not tracked.limb then
+				tracked.loose = true
+				table.insert(told.loose, part)
+			end
+			local before = tracked.cframe
+			checkPlace(part, tracked)
+			local close = closeBy(part.Position)
+			local changed = sampleLook(part, tracked) or tracked.cframe ~= before
+			if changed and close then
+				wake(part, tracked)
+				tracked.moved = os.clock()
+			end
+			-- One that is followed, or far away, goes on telling for its next few changes, so a blink or a jump there and back ends
+			-- on time. One that changes all the time uses these up, and is then looked at like the others until it rests. A new size
+			-- also tells of a new mass, a frame later, so what brings nothing new counts for little.
+			local tells = tracked.tells or 0
+			if close and not moving[part] then
+				told.listen(part)
+			elseif tells &lt; 4 then
+				if moving[part] and hasMoved(tracked, part.CFrame) then
+					note(part, tracked)
+					tracked.moved, changed = os.clock(), true
+				end
+				tracked.tells = tells + if changed then 1 else 0.1
+				told.listen(part)
+			end
+		elseif part:IsDescendantOf(workspace) then
+			if showsNothing(part) then
+				told.listen(part)
+			else
+				savePart(part)
+			end
+		end
+	end
+	for _ = 1, math.min(PER_FRAME.loose, #told.loose) do
+		told.at = if told.at &gt; #told.loose then 1 else told.at
+		local part = told.loose[told.at]
+		local tracked = world[part]
+		if tracked then
+			checkPlace(part, tracked)
+			told.at += 1
+		else
+			told.loose[told.at] = told.loose[#told.loose]
+			told.loose[#told.loose] = nil
+			if #told.loose == 0 then
+				break
+			end
+		end
+	end
+	for _ = 1, math.min(PER_FRAME.places, #order) do
+		if told.sweep &gt; #order then
+			told.sweep = 1
+		end
+		local part = order[told.sweep]
+		local tracked = world[part]
+		if tracked then
+			checkPlace(part, tracked)
+			if not moving[part] and not tracked.limb then
+				tracked.tells = 0
+				told.listen(part)
+			end
+		end
+		told.sweep += 1
+	end
+	if away then
+		log({ t = exactly(), ["do"] = "world.move", to = away })
+	end
+	for _ = 1, 40 do
+		local part = waiting[told.waiting]
+		if not part or os.clock() - began &gt; SAVE_TIME then
+			break
+		end
+		told.waiting += 1
+		savePart(part)
+	end
+	for _ = 1, math.min(PER_FRAME.unseen, #unseen) do
+		if told.unseen &gt; #unseen then
+			told.unseen = 1
+		end
+		local part = unseen[told.unseen]
+		local shows = part and not showsNothing(part)
+		if shows or world[part] or not part:IsDescendantOf(workspace) then
+			unseen[told.unseen] = unseen[#unseen]
+			unseen[#unseen] = nil
+			if shows then
+				savePart(part)
+			end
+			if #unseen == 0 or os.clock() - began &gt; SAVE_TIME then
+				break
+			end
+		else
+			told.unseen += 1
+		end
+	end
+	for _ = 1, math.min(PER_FRAME.looks, #order) do
+		if cursor &gt; #order then
+			cursor = 1
+		end
+		local part = order[cursor]
+		local tracked = world[part]
+		if not tracked then
+			order[cursor] = order[#order]
+			order[#order] = nil
+			if #order == 0 then
+				break
+			end
+			continue
+		end
+		cursor += 1
+		if not moving[part] and not tracked.limb and closeBy(part.Position) and hasMoved(tracked, part.CFrame) then
+			wake(part, tracked)
+		end
+		if sampleLook(part, tracked) and closeBy(part.Position) then
+			wake(part, tracked)
+		end
+	end
+end
+
+-- Everything that moves, a hundred parts a frame. When there are more, the next frames go on with the rest (more), so nothing is
+-- left hanging in the air.
+local function sampleMoving(more: boolean?)
+	for part in if more then {} else limbs do -- a body that fades in or out is seen at once
+		local tracked = world[part]
+		if tracked then
+			sampleLook(part, tracked)
+		end
+	end
+	local camera = workspace.CurrentCamera
+	local eye = if camera then camera.CFrame.Position else Vector3.zero
+	-- What is near comes first. Sorting them all would take longer than looking at them.
+	local list, far = {}, {}
+	for part in moving do
+		local tracked = world[part]
+		if not tracked then
+			moving[part] = nil
+		elseif (tracked.cframe.Position - eye).Magnitude &lt; 150 or (part.Position - eye).Magnitude &lt; 150 then -- also what just left
+			table.insert(list, part)
+		else
+			table.insert(far, part)
+		end
+	end
+	local near = #list
+	-- The far ones take turns.
+	for index = 1, if more then 0 else math.min(#far, MOVING_LIMIT) do
+		told.far = told.far % #far + 1
+		table.insert(list, far[told.far])
+	end
+	local to, any, moved = {}, false, 0
+	local from, count = told.near, if more then math.min(told.left, #list) else #list
+	if not more then
+		told.before, told.round = told.round, os.clock()
+	end
+	told.near, told.left = 1, 0
+	for turn = 1, count do
+		local index = (from + turn - 2) % #list + 1
+		if moved &gt;= MOVING_LIMIT then
+			told.near, told.left = index, count - turn + 1
+			break
+		end
+		local part = list[index]
+		local tracked = world[part]
+		local cframe = part.CFrame
+		if cframe ~= tracked.seen and hasMoved(tracked, cframe) then
+			moved += 1
+			tracked.cframe = cframe
+			tracked.moved = os.clock()
+			tracked.spot = cframe.Position
+			tracked.rests = if index &lt;= near then 20 else 2 -- it may go on after a pause, such as a player who stands still
+			tracked.info.at = place(cframe)
+			to[tostring(tracked.id)] = tracked.info.at
+			any = true
+		elseif os.clock() - tracked.moved &gt; 2 then
+			if os.clock() - tracked.moved &gt; (tracked.rests or 2) then
+				moving[part] = nil
+			end
+		end
+		tracked.seen = cframe
+		if os.clock() - tracked.moved &lt; 2 and sampleLook(part, tracked) then
+			tracked.moved = os.clock()
+		end
+		if tracked.moved &lt; told.before then -- it rested since the round before
+			tracked.tells = 0
+			told.listen(part)
+		end
+	end
+	if any then
+		log({ t = exactly(), ["do"] = "world.move", to = to })
+	end
+	local fades, looks = nil :: any, 0
+	for part, decals in if more then {} else bare do
+		looks += 1
+		local tracked = world[part]
+		if tracked and looks &lt;= MOVING_LIMIT then
+			local fresh = strengths(decals)
+			if not same(tracked.info.fade, fresh) then
+				tracked.info.fade = fresh
+				fades = fades or {}
+				fades[tostring(tracked.id)] = fresh
+			end
+		end
+	end
+	if fades then
+		log({ t = now(), ["do"] = "world.fade", to = fades })
+	end
+end
+
+-- Players' bodies. A limb hangs from another by a joint, so only how it is turned from that limb is saved. The one
+-- they all hang from also says where it is. This follows any movement, whether an animation made it or the game's code.
+local function findJoints()
+	for part, limb in limbs do
+		for _, child: any in part:GetChildren() do
+			local a: any, b: any, pivot: Vector3?, out: Vector3? = nil, nil, nil, nil
+			if child:IsA("Motor6D") then
+				a, b, pivot, out = child.Part0, child.Part1, child.C0.Position, child.C1.Position
+			elseif child:IsA("AnimationConstraint") and child.Attachment0 and child.Attachment1 then
+				a, b = child.Attachment0.Parent, child.Attachment1.Parent
+				if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+					pivot = a.CFrame:PointToObjectSpace(child.Attachment0.WorldPosition)
+					out = b.CFrame:PointToObjectSpace(child.Attachment1.WorldPosition)
+				end
+			end
+			local low = b and limbs[b]
+			if pivot and out and low and limbs[a] and limbs[a].owner == low.owner and world[a] and world[b] then
+				if low.up ~= a or (low.pivot - pivot).Magnitude &gt; 0.02 or (low.out - out).Magnitude &gt; 0.02 then
+					low.up, low.pivot, low.out, low.last = a, pivot, out, ""
+					local joint = { r2(pivot.X), r2(pivot.Y), r2(pivot.Z), r2(out.X), r2(out.Y), r2(out.Z) }
+					world[b].info.up, world[b].info.joint = world[a].id, joint
+					log({ t = now(), ["do"] = "world.change", id = low.id, set = { up = world[a].id, joint = joint } })
+				end
+			end
+		end
+	end
+end
+local function turned(cframe: CFrame): (number, number, number) -- a turn as hundredths of a radian around each axis
+	local axis, angle = cframe:ToAxisAngle()
+	local v = axis * angle * 100
+	return math.round(v.X), math.round(v.Y), math.round(v.Z)
+end
+local jointsAt = 0
+local function sampleBodies()
+	if os.clock() - jointsAt &gt; 2 then
+		jointsAt = os.clock()
+		findJoints()
+	end
+	local camera = workspace.CurrentCamera
+	local eye = if camera then camera.CFrame.Position else Vector3.zero
+	local needed: { [BasePart]: boolean } = {} -- a hidden limb only counts when one that shows hangs from it
+	for part in limbs do
+		if hiddenBy(part) &lt; 0.98 and (part.Position - eye).Magnitude &lt; BODY_RANGE then
+			local each: BasePart? = part
+			while each and not needed[each] do
+				needed[each] = true
+				each = if limbs[each] then limbs[each].up else nil
+			end
+		end
+	end
+	local to, any = {}, false
+	for part in needed do
+		local limb = limbs[part]
+		if not limb then
+			continue
+		end
+		local at, value: any = part.CFrame, nil
+		if limb.up then
+			local from = limb.up.CFrame:ToObjectSpace(at)
+			if (from * limb.out - limb.pivot).Magnitude &lt; 0.15 then -- still joined
+				value = { turned(from) }
+			end
+		end
+		if not value then
+			value = { r2(at.X), r2(at.Y), r2(at.Z), turned(at) }
+			world[part].info.at = place(at)
+		end
+		local key = table.concat(value, ",")
+		if key ~= limb.last then
+			limb.last = key
+			to[tostring(limb.id)] = value
+			any = true
+		end
+	end
+	if any then
+		log({ t = exactly(), ["do"] = "pose", to = to })
+	end
+end
+
+-- Models that bend: where each bone is, seen from its part.
+local function sampleBends()
+	local camera = workspace.CurrentCamera
+	local eye = if camera then camera.CFrame.Position else Vector3.zero
+	local to, any, count = {}, false, 0
+	for part, bend in bending do
+		if count &gt;= BEND_LIMIT then
+			break
+		end
+		if (part.Position - eye).Magnitude &lt; BEND_RANGE and hiddenBy(part) &lt; 0.98 then
+			count += 1
+			local origin, pose = part.CFrame:Inverse(), {}
+			for _, bone in bend.bones do
+				for _, value in place(origin * bone.TransformedWorldCFrame) do
+					table.insert(pose, value)
+				end
+			end
+			local key = table.concat(pose, ",")
+			if key ~= bend.last then
+				bend.last, bend.pose = key, pose
+				to[tostring(world[part].id)] = pose
+				any = true
+			end
+		end
+	end
+	if any then
+		log({ t = exactly(), ["do"] = "world.bend", to = to })
+	end
+end
+
+local function sampleSigns()
+	local camera = workspace.CurrentCamera
+	local clock, ready = os.clock(), 0
+	for layer: any, sign in signs do
+		if clock - sign.checked &lt; (if sign.best == 0 then 0.2 else 1) then
+			continue
+		end
+		sign.checked = clock
+		local part = signSpot(layer)
+		local height = layer.AbsoluteSize.Y
+		if not part or height &lt; 1 or sign.best == 0 and not layer.Enabled then
+			continue
+		end
+		local flat = layer:IsA("SurfaceGui")
+		if sign.best &gt; 0 and (flat or height &lt; sign.best * 1.5 or sign.best &gt; 200) then
+			continue
+		end
+		if sign.best == 0 and camera and (part.Position - camera.CFrame.Position).Magnitude &gt; SIGN_RANGE then
+			continue
+		end
+		savePart(part, true)
+		if not world[part] then
+			continue
+		end
+		sign.best, sign.on = height, world[part].id
+		markUi(layer)
+		for _, object in layer:GetDescendants() do
+			if uiIds[object] then
+				markUi(object)
+			end
+		end
+		ready += 1
+		if ready &gt;= 6 then
+			break
+		end
+	end
+end
+
+return {
+	world = world, order = order, bending = bending, waiting = waiting, unseen = unseen, told = told,
+	LIMBS = LIMBS, limbs = limbs, allSkins = allSkins, showsNothing = showsNothing, describe = describe, savePart = savePart,
+	forgetPart = forgetPart, hasMoved = hasMoved, scanWorld = scanWorld, sampleMoving = sampleMoving, sampleBodies = sampleBodies, sampleBends = sampleBends,
+	sampleSigns = sampleSigns,
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="REffects"><Properties><string name="Name">Effects</string><ProtectedString name="Source">--!strict
+-- Lamps, beams, trails, outlines, particles, the ground, and how the world is lit.
+local Lighting = game:GetService("Lighting")
+
+local Common = require(script.Parent.Common)
+local hub, RECORD_LIGHTING, WORLD_EVERY, now, exactly, r1, r2 = Common.hub, Common.RECORD_LIGHTING, Common.WORLD_EVERY, Common.now, Common.exactly, Common.r1, Common.r2
+local r3, hex, pictureId, log, newId, place, pack = Common.r3, Common.hex, Common.pictureId, Common.log, Common.newId, Common.place, Common.pack
+local Screen = require(script.Parent.Screen)
+local same = Screen.same
+local World = require(script.Parent.World)
+local world, describe, savePart, hasMoved = World.world, World.describe, World.savePart, World.hasMoved
+
+-- Lamps. Each is kept as one more thing in the world, with its own place, so it can move and change like a part.
+type Lamp = { id: number, info: any, cframe: CFrame }
+local lamps: { [Light]: Lamp } = {}
+local addLamp, forgetLamp, sampleLamps
+do
+	local function lampAt(light: Light): CFrame?
+		local home = light.Parent
+		if home and home:IsA("Attachment") then
+			return home.WorldCFrame
+		end
+		return if home and home:IsA("BasePart") then home.CFrame else nil
+	end
+	local function describeLamp(light: any): any
+		local home = light.Parent
+		local info: any = {
+			shape = "lamp", kind = string.gsub(light.ClassName, "Light", ""), color = hex(light.Color), power = r2(light.Brightness),
+			range = r1(light.Range), off = not light.Enabled, shadows = light.Shadows,
+		}
+		if not light:IsA("PointLight") then
+			info.angle, info.face = r1(light.Angle), light.Face.Value
+			info.size = if home:IsA("BasePart") then { r2(home.Size.X), r2(home.Size.Y), r2(home.Size.Z) } else { 0, 0, 0 }
+		end
+		return info
+	end
+	function addLamp(light: Light)
+		local at = lampAt(light)
+		if lamps[light] or not at or not RECORD_LIGHTING then
+			return
+		end
+		local info = describeLamp(light)
+		info.id, info.t, info.at = newId(), now(), place(at)
+		lamps[light] = { id = info.id, info = info, cframe = at }
+		table.insert(hub.batch.world, info)
+	end
+	function forgetLamp(light: Light)
+		if lamps[light] then
+			log({ t = now(), ["do"] = "world.remove", id = lamps[light].id })
+			lamps[light] = nil
+		end
+	end
+	local function changed(known: any, fresh: any): any
+		local set: any = nil
+		for key, value in fresh do
+			if not same(known[key], value) then
+				set = set or {}
+				set[key], known[key] = value, value
+			end
+		end
+		return set
+	end
+	function sampleLamps()
+		local to, any = {}, false
+		for light, lamp in lamps do
+			local at = lampAt(light)
+			if at and hasMoved(lamp :: any, at) then
+				lamp.cframe, lamp.info.at = at, place(at)
+				to[tostring(lamp.id)] = lamp.info.at
+				any = true
+			end
+			if at then
+				local set = changed(lamp.info, describeLamp(light))
+				if set then
+					log({ t = now(), ["do"] = "world.change", id = lamp.id, set = set })
+				end
+			end
+		end
+		if any then
+			log({ t = exactly(), ["do"] = "world.move", to = to })
+		end
+	end
+end
+
+-- Effects: guide arrows and lasers (beams), trails, outlines (highlights) and particles. Each is one more thing in the
+-- world. Only how it is set up is saved, never how it looks from moment to moment: the page draws that again. The ends of
+-- a beam are saved as places on the parts they hang from, so following a player costs nothing extra.
+-- A setting left as Roblox has it is not sent.
+local addEffect, forgetEffect, sampleEffects, effectList
+do
+	local KINDS: { [string]: { string } } = {
+		Beam = { "Enabled", "Color", "Transparency", "Texture", "TextureLength", "TextureMode", "TextureSpeed", "Width0", "Width1",
+			"CurveSize0", "CurveSize1", "FaceCamera", "LightEmission", "LightInfluence", "Brightness", "Segments", "ZOffset" },
+		Trail = { "Enabled", "Color", "Transparency", "Texture", "TextureLength", "TextureMode", "WidthScale", "Lifetime",
+			"MaxLength", "MinLength", "FaceCamera", "LightEmission", "LightInfluence", "Brightness" },
+		ParticleEmitter = { "Enabled", "Color", "Transparency", "Texture", "Size", "Squash", "Rate", "Lifetime", "Speed", "SpreadAngle",
+			"Acceleration", "Drag", "Rotation", "RotSpeed", "EmissionDirection", "LockedToPart", "Orientation", "Shape", "ShapeStyle",
+			"ShapeInOut", "LightEmission", "LightInfluence", "Brightness", "ZOffset", "TimeScale", "FlipbookLayout", "FlipbookMode", "FlipbookFramerate" },
+		Fire = { "Enabled", "Color", "SecondaryColor", "Heat", "Size", "TimeScale" },
+		Smoke = { "Enabled", "Color", "Opacity", "RiseVelocity", "Size", "TimeScale" },
+		Sparkles = { "Enabled", "SparkleColor", "TimeScale" },
+		Highlight = { "Enabled", "FillColor", "FillTransparency", "OutlineColor", "OutlineTransparency", "DepthMode" },
+	}
+	local LIMIT, MEMBERS = 600, 400
+	local usual: { [string]: any } = {}
+	local effects: { [Instance]: any } = {}
+	local queue: { Instance } = {}
+	local count, turnNow = 0, 1
+	local hot: { [Instance]: boolean } = {}
+	local FADES: { [string]: boolean } = { FillTransparency = true, OutlineTransparency = true, FillColor = true, OutlineColor = true, Adornee = true }
+	local HOT_EVERY = 0.05
+	local AGAIN = 4 -- seconds until one that told nothing is read anyway
+
+	local function plain(value: any): any
+		local kind = typeof(value)
+		if kind == "ColorSequence" or kind == "NumberSequence" then
+			local out, even = {}, true
+			for index, key in value.Keypoints do
+				local v: any = if kind == "ColorSequence" then hex(key.Value) else r3(key.Value)
+				even = even and (index == 1 or v == out[2])
+				table.insert(out, r3(key.Time))
+				table.insert(out, v)
+			end
+			return if even then out[2] else out
+		elseif kind == "NumberRange" then
+			return { r2(value.Min), r2(value.Max) }
+		elseif kind == "Color3" then
+			return hex(value)
+		elseif kind == "Vector3" then
+			return { r2(value.X), r2(value.Y), r2(value.Z) }
+		elseif kind == "Vector2" then
+			return { r2(value.X), r2(value.Y) }
+		elseif kind == "EnumItem" then
+			return value.Value
+		elseif kind == "number" then
+			return r3(value)
+		elseif kind == "string" then
+			return if value == "" then nil else pictureId(value)
+		end
+		return value
+	end
+	-- Which saved part something hangs from, and where on it. 0 is the world itself.
+	local function hold(part: any, at: CFrame): { number }
+		local out = { 0 }
+		if part and part:IsA("BasePart") and not part:IsA("Terrain") then
+			savePart(part, true)
+			if world[part] then
+				out[1] = world[part].id
+			end
+		end
+		local spot = if out[1] ~= 0 then part.CFrame:ToObjectSpace(at) else at
+		for _, value in place(spot) do
+			table.insert(out, value)
+		end
+		return out
+	end
+	local function holdPoint(point: any): any
+		return if point and point:IsDescendantOf(workspace) then hold(point.Parent, point.WorldCFrame) else nil
+	end
+	local counted: { [Instance]: any } = setmetatable({}, { __mode = "k" }) :: any
+	local function members(object: Instance?): { number }
+		local out: { number } = {}
+		if object and counted[object] and os.clock() - counted[object].at &lt; 1 then
+			return counted[object].list
+		end
+		if object and object:IsA("BasePart") and world[object] then
+			table.insert(out, world[object].id)
+		elseif object and object:IsA("Model") then
+			for _, part in object:GetDescendants() do
+				local known = part:IsA("BasePart") and world[part]
+				if known then
+					table.insert(out, known.id)
+					if #out &gt;= MEMBERS then
+						break
+					end
+				end
+			end
+		end
+		table.sort(out)
+		if object and #out &gt; 0 then
+			counted[object] = { at = os.clock(), list = out }
+		end
+		return out
+	end
+	local function describe(object: any): any
+		local info: any = {}
+		for _, name in KINDS[object.ClassName] do
+			pcall(function()
+				local value = plain(object[name])
+				info[name] = if value == nil then "" else value
+			end)
+		end
+		if object:IsA("Beam") or object:IsA("Trail") then
+			info.from, info.to = holdPoint(object.Attachment0) or 0, holdPoint(object.Attachment1) or 0
+		elseif object:IsA("Highlight") then
+			info.on = members(object.Adornee or object.Parent)
+		else
+			local home = object.Parent
+			if home and home:IsA("Attachment") then
+				info.from = holdPoint(home) or 0
+			elseif home and home:IsA("BasePart") then
+				info.from, info.box = hold(home, home.CFrame), { r2(home.Size.X), r2(home.Size.Y), r2(home.Size.Z) }
+			end
+		end
+		return info
+	end
+
+	function addEffect(object: Instance)
+		if KINDS[object.ClassName] and not effects[object] and count &lt; LIMIT then
+			count += 1
+			local known: any = {}
+			effects[object] = known
+			table.insert(queue, object)
+			-- A flash is over long before the next look, so what switches on, off or fades says so itself.
+			local fades = object:IsA("Highlight")
+			known.link = object.Changed:Connect(function(name: any)
+				if name == "Enabled" or fades and FADES[name] then
+					hot[object] = true
+				else
+					known.told = true
+				end
+			end)
+		end
+	end
+	function forgetEffect(object: Instance)
+		local known = effects[object]
+		if known then
+			count -= 1
+			effects[object], hot[object] = nil, nil
+			known.link:Disconnect()
+			if known.info then
+				log({ t = now(), ["do"] = "world.remove", id = known.info.id })
+			end
+		end
+	end
+	local function changed(object: Instance, known: any, clock: number)
+		known.at = clock
+		local fresh, set = describe(object), nil :: any
+		for name, value in fresh do
+			if not same(known.all[name], value) then
+				set = set or {}
+				set[name], known.info[name] = value, value
+			end
+		end
+		if set then
+			log({ t = now(), ["do"] = "world.change", id = known.info.id, set = set })
+		end
+		known.all = fresh
+	end
+	-- A little every frame, and each one three times a second at most, or twenty while it flashes.
+	function sampleEffects()
+		local began = os.clock()
+		for object in hot do
+			local known = effects[object]
+			if not known or not known.info then
+				hot[object] = nil
+			elseif began - known.at &gt;= HOT_EVERY then
+				hot[object] = nil
+				changed(object, known, began)
+				if os.clock() - began &gt; 0.0003 then
+					break
+				end
+			end
+		end
+		for _ = 1, math.ceil(#queue / 15) do -- all of them about four times a second
+			if os.clock() - began &gt; 0.00015 then
+				break
+			end
+			if turnNow &gt; #queue then
+				turnNow = 1
+			end
+			local object: any = queue[turnNow]
+			local known = object and effects[object]
+			if not known then
+				queue[turnNow] = queue[#queue]
+				queue[#queue] = nil
+				continue
+			end
+			turnNow += 1
+			if began - (known.at or 0) &lt; WORLD_EVERY then
+				continue
+			end
+			if known.info then
+				-- The ends of a beam can be moved without the beam itself telling.
+				local a, b = nil :: any, nil :: any
+				if object:IsA("Beam") or object:IsA("Trail") then
+					a, b = object.Attachment0 and object.Attachment0.CFrame, object.Attachment1 and object.Attachment1.CFrame
+				end
+				if known.told or a ~= known.a or b ~= known.b or began - known.at &gt; (if object:IsA("Highlight") then 1 else AGAIN) then
+					known.told, known.a, known.b = nil, a, b
+					changed(object, known, began)
+				end
+				continue
+			end
+			known.at = began
+			local fresh = describe(object)
+			if object:IsDescendantOf(workspace) then
+				local class = object.ClassName
+				usual[class] = usual[class] or describe(Instance.new(class :: any))
+				local info: any = { shape = "effect", kind = class, id = newId(), t = now() }
+				for name, value in fresh do
+					if not same(usual[class][name], value) then
+						info[name] = value
+					end
+				end
+				known.info = info
+				table.insert(hub.batch.world, table.clone(info))
+			end
+			known.all = fresh
+		end
+	end
+	function effectList(list: { any })
+		for _, known in effects do
+			if known.info then
+				table.insert(list, known.info)
+			end
+		end
+	end
+end
+
+-- The ground, in square tiles at fixed places: fine ones close by, coarse ones far away. Each is looked at once, a few points a
+-- frame, so a tile is the same in every replay of a game. The one the player stands on is looked at again, in case the game digs.
+local groundList: (list: { any }) -&gt; ()
+local sampleGround: () -&gt; ()
+do
+	local POINTS, BUDGET = 17, 0.0003 -- points along one side, seconds a frame
+	local LEVELS = { { cell = 4, reach = 130 }, { cell = 16, reach = 520 }, { cell = 64, reach = 2000 } }
+	-- One letter for a small step from what the points before it suggest, "~" and three letters for a big one, a space for no ground.
+	local LETTERS = {}
+	for code = 33, 125 do
+		if code ~= 34 and code ~= 92 then
+			table.insert(LETTERS, string.char(code))
+		end
+	end
+	local BASE = #LETTERS
+	local function pack(values: { any }): string
+		local out = table.create(#values)
+		for index, value in values do
+			if not value then
+				table.insert(out, " ")
+				continue
+			end
+			local column = (index - 1) % POINTS
+			local left = if column &gt; 0 then values[index - 1] else nil
+			local up = values[index - POINTS]
+			local corner = if column &gt; 0 then values[index - POINTS - 1] else nil
+			local guess = if left and up and corner then left + up - corner else left or up or 0
+			local step = value - guess
+			step = if step &gt;= 0 then step * 2 else -step * 2 - 1
+			if step &lt; BASE then
+				table.insert(out, LETTERS[step + 1])
+			else
+				step = math.min(step, BASE ^ 3 - 1)
+				table.insert(out, "~" .. LETTERS[step // BASE ^ 2 + 1] .. LETTERS[step // BASE % BASE + 1] .. LETTERS[step % BASE + 1])
+			end
+		end
+		return table.concat(out)
+	end
+	local top, dry = RaycastParams.new(), RaycastParams.new()
+	for _, params in { top, dry } do
+		params.FilterType = Enum.RaycastFilterType.Include
+		params.FilterDescendantsInstances = { workspace.Terrain }
+	end
+	top.IgnoreWater, dry.IgnoreWater = false, true
+
+	local tiles: { [string]: any } = {}
+	local work: any, chooseAt, digAt = nil, 0, 0
+	local function begin(key: string, cell: number, x: number, z: number, high: number)
+		work = { key = key, cell = cell, x = x, z = z, high = high, h = table.create(POINTS ^ 2), w = table.create(POINTS ^ 2), m = {}, of = {}, at = 0, wet = false, some = false }
+	end
+	local function choose(eye: Vector3)
+		local best, bestFar, high = nil, math.huge, math.round(eye.Y / 1000) * 1000 + 1000
+		for index, level in LEVELS do
+			local wide = level.cell * (POINTS - 1)
+			local reach = math.ceil(level.reach / wide)
+			local i, j = eye.X // wide, eye.Z // wide
+			for a = i - reach, i + reach do
+				for b = j - reach, j + reach do
+					local dx, dz = math.max(a * wide - eye.X, eye.X - (a + 1) * wide, 0), math.max(b * wide - eye.Z, eye.Z - (b + 1) * wide, 0)
+					local far = math.sqrt(dx * dx + dz * dz)
+					if far &lt;= level.reach then
+						local key = `{index} {a} {b}`
+						if not tiles[key] and far / level.reach + index * 0.4 &lt; bestFar then
+							best, bestFar = { key, level.cell, a * wide, b * wide, high }, far / level.reach + index * 0.4
+						end
+					end
+				end
+			end
+		end
+		if best then
+			begin(table.unpack(best))
+			return
+		end
+		local now_ = os.clock()
+		if now_ - digAt &gt; 3 then
+			digAt = now_
+			local wide = LEVELS[1].cell * (POINTS - 1)
+			local a, b = eye.X // wide, eye.Z // wide
+			begin(`1 {a} {b}`, LEVELS[1].cell, a * wide, b * wide, high)
+			for key, tile in tiles do -- far behind the player
+				if tile.level &lt; 3 and (Vector3.new(tile.x, eye.Y, tile.z) - eye).Magnitude &gt; LEVELS[tile.level].reach * 2.5 then
+					tiles[key] = nil
+					if tile.info then
+						log({ t = now(), ["do"] = "world.remove", id = tile.info.id })
+					end
+				end
+			end
+		end
+	end
+	local function finish()
+		local done = work
+		work = nil
+		local known = tiles[done.key]
+		if not done.some and not (known and known.info) then
+			tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z }
+			return
+		end
+		local terrain = workspace.Terrain
+		local colors = {}
+		for _, material in done.of do
+			local ok, color = pcall(terrain.GetMaterialColor, terrain, material)
+			table.insert(colors, if ok then hex(color) else "#7a9a5a")
+		end
+		local names = {}
+		for _, material in done.of do
+			table.insert(names, material.Name)
+		end
+		local fresh: any = {
+			h = pack(done.h),
+			m = if #names &gt; 1 then table.concat(done.m) else "",
+			of = names,
+			colors = colors,
+			w = if done.wet then pack(done.w) else "",
+			water = if done.wet then { hex(terrain.WaterColor), r2(terrain.WaterTransparency) } else {},
+		}
+		if known and known.info then
+			local set: any = nil
+			for name, value in fresh do
+				if not same(known.info[name], value) then
+					set = set or {}
+					set[name], known.info[name] = value, value
+				end
+			end
+			if set then
+				log({ t = now(), ["do"] = "world.change", id = known.info.id, set = set })
+			end
+			return
+		end
+		fresh.shape, fresh.id, fresh.t, fresh.cell, fresh.x, fresh.z = "ground", newId(), now(), done.cell, done.x, done.z
+		tiles[done.key] = { level = tonumber(string.sub(done.key, 1, 1)), x = done.x, z = done.z, info = fresh }
+		table.insert(hub.batch.world, table.clone(fresh))
+	end
+	function sampleGround()
+		local camera, began = workspace.CurrentCamera, os.clock()
+		if not work then
+			if not camera or began - chooseAt &lt; 0.05 then
+				return
+			end
+			chooseAt = began
+			if workspace.Terrain.MaxExtents.Max.X &lt;= workspace.Terrain.MaxExtents.Min.X or workspace.Terrain:CountCells() == 0 then
+				chooseAt = began + 2 -- no ground in this game, so look again later
+				return
+			end
+			choose(camera.CFrame.Position)
+			return
+		end
+		local down, fine = Vector3.new(0, -4000, 0), 16 / work.cell
+		repeat
+			local index = work.at
+			local from = Vector3.new(work.x + index % POINTS * work.cell, work.high, work.z + index // POINTS * work.cell)
+			local hit = workspace:Raycast(from, down, top)
+			local wet = false
+			if hit and hit.Material == Enum.Material.Water then
+				wet, work.wet, work.some = math.round(hit.Position.Y * 4), true, true
+				hit = workspace:Raycast(from, down, dry)
+			end
+			work.w[index + 1] = wet
+			work.h[index + 1] = if hit then math.round(hit.Position.Y * fine) else false
+			local letter = 0
+			if hit then
+				work.some = true
+				letter = table.find(work.of, hit.Material) or 0
+				if letter == 0 then
+					table.insert(work.of, hit.Material)
+					letter = #work.of
+				end
+			end
+			work.m[index + 1] = string.char(64 + letter)
+			work.at += 1
+		until work.at == POINTS ^ 2 or os.clock() - began &gt; BUDGET
+		if work.at == POINTS ^ 2 then
+			finish()
+		end
+	end
+	function groundList(list: { any })
+		for _, tile in tiles do
+			if tile.info then
+				table.insert(list, tile.info)
+			end
+		end
+	end
+end
+
+-- Everything that sets how the world is lit, watched like one more thing in the world.
+local LIGHTING: { [string]: { string } } = {
+	Lighting = { "Brightness", "Ambient", "OutdoorAmbient", "ColorShift_Top", "ColorShift_Bottom", "ExposureCompensation",
+		"EnvironmentDiffuseScale", "EnvironmentSpecularScale", "GlobalShadows", "ShadowSoftness", "ClockTime",
+		"FogColor", "FogStart", "FogEnd", "LightingStyle" },
+	Atmosphere = { "Density", "Offset", "Color", "Decay", "Glare", "Haze" },
+	Clouds = { "Enabled", "Cover", "Density", "Color" },
+	ColorCorrectionEffect = { "Enabled", "Brightness", "Contrast", "Saturation", "TintColor" },
+	ColorGradingEffect = { "Enabled", "TonemapperPreset" },
+	BloomEffect = { "Enabled", "Intensity", "Size", "Threshold" },
+	BlurEffect = { "Enabled", "Size" },
+	DepthOfFieldEffect = { "Enabled", "FarIntensity", "NearIntensity", "FocusDistance", "InFocusRadius" },
+	SunRaysEffect = { "Enabled", "Intensity", "Spread" },
+	Sky = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp", "SkyboxOrientation", "SunAngularSize", "MoonAngularSize",
+		"SunTextureId", "CelestialBodiesShown", "StarCount" },
+}
+local function plainValue(value: any): any
+	local kind = typeof(value)
+	if kind == "Color3" then
+		return hex(value)
+	elseif kind == "Vector3" then
+		return { r3(value.X), r3(value.Y), r3(value.Z) }
+	elseif kind == "EnumItem" then
+		return value.Name
+	end
+	return if kind == "number" then r3(value) else value
+end
+local function describeLighting(): any
+	local out: any = {}
+	local function read(object: Instance)
+		local values: any = {}
+		for _, property in LIGHTING[object.ClassName] or {} do
+			pcall(function()
+				local value = (object :: any)[property]
+				values[property] = plainValue(value)
+				if string.sub(property, 1, 6) == "Skybox" and type(value) == "string" then
+					pictureId(value)
+				end
+			end)
+		end
+		if next(values) then
+			local name, n = object.ClassName, 1
+			while out[name] do -- a game can stack several of the same effect
+				n += 1
+				name = object.ClassName .. n
+			end
+			out[name] = values
+		end
+	end
+	read(Lighting)
+	out.Lighting.sun, out.Lighting.moon = plainValue(Lighting:GetSunDirection()), plainValue(Lighting:GetMoonDirection())
+	for _, home in { Lighting :: Instance, workspace.CurrentCamera, workspace.Terrain } do
+		for _, object in home:GetChildren() do
+			if object ~= Lighting then
+				read(object)
+			end
+		end
+	end
+	return out
+end
+local function sampleLighting()
+	local fresh = describeLighting()
+	if not hub.lit then
+		hub.lit = { shape = "lighting", id = newId(), t = now(), is = {} }
+		for name, values in fresh do
+			hub.lit[name] = values
+			hub.lit.is[name] = true
+		end
+		table.insert(hub.batch.world, table.clone(hub.lit))
+		return
+	end
+	local set: any, clear = nil, false
+	for name, values in fresh do
+		local before, different = hub.lit[name], false
+		for key, value in values do
+			different = different or not before or not same(before[key], value)
+		end
+		if different then
+			set = set or {}
+			set[name], hub.lit[name] = values, values
+		end
+	end
+	for name in hub.lit.is do
+		clear = clear or not fresh[name]
+	end
+	for name in fresh do
+		clear = clear or not hub.lit.is[name]
+	end
+	if clear then -- an effect came or went
+		set = set or {}
+		hub.lit.is = {}
+		for name in fresh do
+			hub.lit.is[name] = true
+		end
+		set.is = hub.lit.is
+	end
+	if set then
+		log({ t = now(), ["do"] = "world.change", id = hub.lit.id, set = set })
+	end
+end
+
+return {
+	lamps = lamps, addLamp = addLamp, forgetLamp = forgetLamp, sampleLamps = sampleLamps, effectList = effectList, forgetEffect = forgetEffect,
+	sampleEffects = sampleEffects, addEffect = addEffect, groundList = groundList, sampleGround = sampleGround, describeLighting = describeLighting, sampleLighting = sampleLighting,
+}
+</ProtectedString></Properties></Item></Item><Item class="ModuleScript" referent="RApi"><Properties><string name="Name">Api</string><ProtectedString name="Source">--!strict
+-- Optional. From a LocalScript: require(workspace.Rohog.Api).event("buy_failed", { item = "Kite" })
+local Rohog = {}
+
+function Rohog.event(name: string, data: { [string]: any }?)
+	(script.Parent :: any).GameEvent:Fire(name, data)
+end
+
+return Rohog
+</ProtectedString></Properties></Item></Item></roblox>

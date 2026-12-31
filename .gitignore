@@ -1,0 +1,3 @@
+*.private.rbxmx
+.DS_Store
+__pycache__/
