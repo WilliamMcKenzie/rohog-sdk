@@ -2,7 +2,7 @@
 
 Rohog lets Roblox developers replay the last seconds before a player leaves their game. This is the part that goes into the game: one folder of Luau scripts.
 
-> **Status: early.** Rohog isn't open to the public yet, so there is no public address to send recordings to. You can read exactly what the recorder does here. To use it, you need an address and a key for a Rohog server.
+> **Status: early.** Rohog is at [rohog.com](https://rohog.com). Only a few people can sign in until Roblox has reviewed the app, so signing in may not work for you yet.
 
 ## What it records
 
@@ -42,25 +42,33 @@ To hide more, select any UI object in Studio and add a boolean attribute `RohogP
 
 ## Add it to your game
 
-You need Python 3 to fill in the address and key.
+You need a coding agent that can run Luau in Roblox Studio. Without one, see below.
 
-1. Make the file for your game. This writes `Rohog.private.rbxmx`:
+1. Go to [rohog.com](https://rohog.com) and sign in with Roblox.
+2. Choose **Add a game**, name it, and press **Get the prompt**.
+3. Open your game in Studio, and give the prompt to your coding agent. It adds one folder named `Rohog` to Workspace and turns on Allow HTTP Requests.
+4. Press Play, play for about 20 seconds, and press Stop. Your first replay shows up in Rohog.
+5. Before you publish, check that both of these are on under **File > Experience Settings > Security**:
+   - **Allow HTTP Requests**, so Rohog can send replays.
+   - **Allow Mesh / Image APIs**, so it can read models and pictures.
 
-   ```sh
-   python3 sdk/build.py https://your-rohog-address YOUR_KEY
-   ```
+The prompt has your game's key in it, and it's only shown once. The key can only add recordings to your game and can't read any. Still, keep it private: don't put the prompt, the filled-in recorder, or a place that contains it in a public repository or an uncopylocked game. If it gets out, get a new prompt in Rohog. That turns the old key off, so the recorder has to be added again.
 
-2. Drag that file into the Studio window. A folder named `Rohog` appears in Workspace.
-3. Turn on **File > Experience Settings > Security > Allow HTTP Requests**.
-4. Press Play. The Output window says `[Rohog] Connected to ...`. Press Stop, and the recording is sent.
+### Without a coding agent
 
-The key can only add recordings to your game. It can't read any. Still, keep it private: don't put the filled-in file, or a place that contains it, in a public repository or an uncopylocked game.
+The prompt also has a `curl` command that downloads `Rohog.rbxmx` with your key filled in. Run it in a terminal, drag the file into the Studio window, turn on both settings above, and go on with step 4.
 
-`Rohog.rbxmx` in this repository has no key. It's the same recorder, for reading or comparing.
+You can also build that file from this repository with Python 3. The key is in the prompt, after `Bearer`. This writes `Rohog.private.rbxmx`:
+
+```sh
+python3 sdk/build.py https://rohog.com YOUR_KEY
+```
+
+`Rohog.rbxmx` in this repository has no key, so it doesn't record. It's there to read or compare.
 
 ## Remove it
 
-Delete the `Rohog` folder from Workspace and publish your game. Nothing else in your place was changed, apart from Allow HTTP Requests. Turn that off again if nothing else in your game needs it.
+Delete the `Rohog` folder from Workspace and publish your game. Nothing else in your place was changed, apart from Allow HTTP Requests and Allow Mesh / Image APIs. Turn those off again if nothing else in your game needs them.
 
 Servers that are already running keep recording until they close. Removing the recorder doesn't delete recordings that were already sent.
 
