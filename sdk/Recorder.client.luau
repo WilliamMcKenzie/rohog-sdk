@@ -226,9 +226,17 @@ end
 local camera = workspace.CurrentCamera
 local viewport = if camera then camera.ViewportSize else Vector2.new(1280, 720)
 local view = Screen.wholeScreen(viewport)
+-- A tablet can have a keyboard, and a laptop a touch screen. Roblox says which of them the player is meant to use.
+local touch = UserInputService.TouchEnabled
+if touch and UserInputService.KeyboardEnabled then
+	local ok, preferred = pcall(function()
+		return (UserInputService :: any).PreferredInput
+	end)
+	touch = if ok then preferred == Enum.PreferredInput.Touch else not UserInputService.MouseEnabled
+end
 local start: any = {
 	screen = { math.round(view.X), math.round(view.Y) },
-	device = if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then "touch" else "desktop",
+	device = if touch then "touch" else "desktop",
 	clock = r2(Lighting.ClockTime),
 	every = r3(WORLD_EVERY), -- seconds between two places of something that moves
 	body = r3(BODY_EVERY), -- the same for players' bodies

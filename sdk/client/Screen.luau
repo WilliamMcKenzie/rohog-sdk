@@ -68,6 +68,23 @@ local function zoomOf(layer: any): number
 	return if layer:IsA("BillboardGui") and height > 0 then 200 / height else 1
 end
 
+-- Text that fits its box stops growing at 100 pixels, or at what the game chose. A sign is seen from near and far, so what is
+-- noted is how large its text is without that limit, and the replay sets the limit for each distance. Gives how much larger that is.
+local function mostOf(gui: any): number
+	local limit = gui:FindFirstChildOfClass("UITextSizeConstraint")
+	return if limit then math.min(limit.MaxTextSize, 100) else 100
+end
+local function unlimited(gui: any): number
+	local words, box = gui.TextBounds, gui.AbsoluteSize
+	if not gui.TextScaled or words.X < 1 or words.Y < mostOf(gui) * 0.97 then
+		return 1
+	end
+	local pad = gui:FindFirstChildOfClass("UIPadding")
+	local wide = if pad then (pad.PaddingLeft.Scale + pad.PaddingRight.Scale) * box.X + pad.PaddingLeft.Offset + pad.PaddingRight.Offset else 0
+	local tall = if pad then (pad.PaddingTop.Scale + pad.PaddingBottom.Scale) * box.Y + pad.PaddingTop.Offset + pad.PaddingBottom.Offset else 0
+	return math.max(1, math.min((box.X - wide) / words.X, (box.Y - tall) / words.Y))
+end
+
 local function describeSign(layer: any): any
 	local sign = signs[layer]
 	local zoom = zoomOf(layer)
@@ -245,7 +262,7 @@ local function describeUi(object: Instance): any
 				thick = child.Thickness * (if own then own.Scale else 1) * (if px then 1 else zoom)
 			end
 			if (child :: any).StrokeSizingMode == Enum.StrokeSizingMode.ScaledSize then
-				thick = child.Thickness * (if onText then (gui :: any).TextBounds.Y * zoom else math.min(size.X, size.Y))
+				thick = child.Thickness * (if onText then (gui :: any).TextBounds.Y * zoom * (if px then unlimited(gui) else 1) else math.min(size.X, size.Y))
 				info.grows = if px then true else nil -- unlike other outlines on a billboard, it shrinks along
 			end
 			local line: { any } = { hex(child.Color), r1(thick), r2(1 - child.Transparency) }
@@ -327,6 +344,11 @@ local function describeUi(object: Instance): any
 			if info.text == (gui :: any).ContentText or gui:IsA("TextBox") and gui.Text == "" then
 				local bounds = gui.TextBounds
 				local by = if px and not gui.TextScaled then 1 else zoom
+				if px and gui.TextScaled then
+					by *= unlimited(gui)
+					local most = mostOf(gui)
+					info.most = if most ~= 100 then most else nil
+				end
 				info.bounds = { r1(bounds.X * by), r1(bounds.Y * by) }
 			end
 			local pad = gui:FindFirstChildOfClass("UIPadding")
