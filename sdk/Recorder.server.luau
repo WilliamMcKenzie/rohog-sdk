@@ -1,7 +1,6 @@
 --!strict
--- Rohog recorder, server side. Holds the last moments of each player in memory and posts them to
--- Rohog when that player leaves. Nothing else about a session is sent.
-local AnalyticsService = game:GetService("AnalyticsService")
+-- Rohog recorder, server side. Holds the last moments of each recorded player in memory and posts them to
+-- Rohog when that player leaves. Of everyone else it only sends how long they played and a few numbers such as FPS.
 local AssetService = game:GetService("AssetService")
 local EncodingService = game:GetService("EncodingService")
 local HttpService = game:GetService("HttpService")
@@ -10,6 +9,7 @@ local RunService = game:GetService("RunService")
 
 local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
 local KEY = "" -- lets this game send recordings. It can't read any.
+local VERSION = 22 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
 
 -- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
 -- plus one every two seconds while new models and pictures are saved.
@@ -37,11 +37,14 @@ local PER_PIECE = 64 -- bytes a piece of a recording takes besides its data
 local root = script.Parent
 local remote = root:WaitForChild("Send") :: RemoteEvent
 
-local function request(method: string, path: string, body: string?, kind: string?): any
+local function request(method: string, path: string, body: string?, kind: string?, more: { [string]: string }?): any
 	local ok, answer = pcall(function()
 		local headers: { [string]: string } = { ["Authorization"] = "Bearer " .. KEY }
 		if kind then
 			headers["Content-Type"] = kind
+		end
+		for name, value in more or {} do
+			headers[name] = value
 		end
 		return HttpService:RequestAsync({
 			Url = ADDRESS .. path,
@@ -58,25 +61,67 @@ end
 
 ------------------------------------------------------------------------------------- Settings
 
--- What Rohog already has, and how many players to record. Asked once, when the server starts.
+-- What Rohog already has, and how to record. Asked when the server starts and every few minutes after that, so Rohog can make
+-- recording lighter, or stop it, without anyone updating their game. New values count for players who join after them.
+type Told = { on: boolean, share: number, window: number, every: number, countEvery: number, worldRate: number, playerRate: number, worldLimit: number, modelGap: number, work: number, record: { [string]: boolean } }
+-- The list of what it has can be long, so that is only asked for once somebody is picked. Until then `listed` is false.
 local known: { [string]: boolean } = {}
-local share = 0
-local window = 15 -- seconds kept before a player leaves
+local listed = false
+local told: Told = { on = false, share = 0, window = 15, every = 300, countEvery = 300, worldRate = 3, playerRate = 10, worldLimit = 12000, modelGap = 1, work = 2.5, record = {} }
 local ready = false
-local function connect(): boolean
-	local answer = request("GET", "/v1/settings")
+local newer = false -- whether this Rohog knows settings at all. An older one only has share and window, and is asked once.
+
+-- A mistake on Rohog's side can't hurt a game: what is out of range counts as the usual value, and none is above what was usual before.
+local function within(value: any, usual: number, low: number, high: number): number
+	return if type(value) == "number" and value >= low and value <= high then value else usual
+end
+local function read(settings: any)
+	for _, key in if type(settings.have) == "table" then settings.have else {} do
+		known[key] = true
+	end
+	listed = listed or type(settings.have) == "table"
+	newer = type(settings.on) == "boolean"
+	if not newer then
+		told.share = within(settings.share, 0, 0, 1)
+		told.on = told.share > 0
+		told.window = math.clamp(tonumber(settings.window) or 15, 5, 300)
+		return
+	end
+	local record = {}
+	for _, part in { "world", "lighting", "effects", "signs", "ui", "input", "errors", "players" } do
+		record[part] = not (type(settings.record) == "table" and settings.record[part] == false)
+	end
+	told = {
+		on = settings.on,
+		share = within(settings.share, 1, 0, 1),
+		window = within(settings.window, 15, 5, 30),
+		every = within(settings.every, 300, 60, 3600),
+		countEvery = within(settings.countEvery, 300, 60, 900),
+		worldRate = within(settings.worldRate, 3, 1, 3),
+		playerRate = within(settings.playerRate, 10, 2, 10),
+		worldLimit = within(settings.worldLimit, 12000, 500, 12000),
+		modelGap = within(settings.modelGap, 1, 1, 30),
+		work = within(settings.work, 2.5, 0.5, 2.5),
+		record = record,
+	}
+end
+
+local function connect(again: boolean?, list: boolean?): boolean
+	local headers = { ["Rohog-Recorder"] = tostring(VERSION) }
+	if not list then
+		headers["Rohog-Again"] = "1" -- without the list. An older Rohog always gives it.
+	end
+	local answer = request("GET", "/v1/settings", nil, nil, headers)
 	if answer.Success then
 		local ok, settings = pcall(function()
 			return HttpService:JSONDecode(answer.Body)
 		end)
 		if ok and type(settings) == "table" then
-			for _, key in settings.have or {} do
-				known[key] = true
-			end
-			share = tonumber(settings.share) or 0
-			window = math.clamp(tonumber(settings.window) or 15, 5, 300)
+			read(settings)
 			return true
 		end
+	elseif again then
+		return false -- the last settings stay, and it's asked again next time
 	elseif string.find(tostring(answer.Body), "not enabled") then
 		warn("[Rohog] Turn on Game Settings > Security > Allow HTTP Requests, then press Play again.")
 	elseif answer.StatusCode == 401 then
@@ -92,19 +137,19 @@ end
 -- A session is a list of parts. Each part starts with the whole picture at that moment, so older
 -- parts can go once a newer one covers the window.
 type Part = { full: number?, list: { string }, bytes: number }
-type Session = { id: string, started: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
+type Session = { id: string, started: number, window: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
 type Frame = { id: string, number: number, data: string }
 local sessions: { [Player]: Session } = {}
 local queue: { Frame } = {}
 local waiting = 0
 local posting = false
 
-local function add(session: Session, data: string)
+local function add(session: Session, data: string): boolean -- whether it grew too large and was dropped
 	local parts = session.parts
 	local last = parts[#parts]
 	table.insert(last.list, data)
 	last.bytes += #data + PER_PIECE
-	while parts[2] and parts[2].full and os.clock() - parts[2].full :: number >= window do
+	while parts[2] and parts[2].full and os.clock() - parts[2].full :: number >= session.window do
 		table.remove(parts, 1)
 	end
 	local total = 0
@@ -115,12 +160,15 @@ local function add(session: Session, data: string)
 		warn(string.format("[Rohog] A recording grew past %d MB and was dropped.", MAX_PLAYER // 1000000))
 		session.stopped = true
 		session.parts = {}
+		return true
 	end
+	return false
 end
 
-local function submit(session: Session, why: string)
+-- Gives back whether there is a recording to send.
+local function submit(session: Session, why: string): boolean
 	if session.stopped then
-		return
+		return false
 	end
 	local list = { session.head }
 	for _, part in session.parts do
@@ -132,12 +180,13 @@ local function submit(session: Session, why: string)
 		size += #data
 	end
 	if waiting + size > MAX_WAITING then
-		return -- a recording with a hole in it can't be played, so it's all or nothing
+		return false -- a recording with a hole in it can't be played, so it's all or nothing
 	end
 	waiting += size
 	for number, data in list do
 		table.insert(queue, { id = session.id, number = number, data = data })
 	end
+	return true
 end
 
 -- One request holds many pieces, each marked with its session and its place in it. Rohog skips
@@ -147,6 +196,7 @@ local function post(): boolean
 		return false
 	end
 	posting = true
+	local sending = queue
 	local parts, size, count = {}, 0, 0
 	for _, frame in queue do
 		if count > 0 and size + #frame.data + 16 > MAX_BODY then
@@ -161,7 +211,9 @@ local function post(): boolean
 		local answer = request("POST", "/v1/record", table.concat(parts), "application/octet-stream")
 		fine = answer.Success
 		-- A refusal won't change by asking again. Anything else is tried later.
-		if fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
+		if queue ~= sending then
+			fine = true -- thrown away meanwhile, see switchOff
+		elseif fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
 			for i = 1, count do
 				waiting -= #queue[i].data
 			end
@@ -173,42 +225,48 @@ local function post(): boolean
 	return fine
 end
 
-local function begin(player: Player)
-	if sessions[player] or player.Parent ~= Players then
+local function newId(): string
+	return (string.upper(string.sub(HttpService:GenerateGUID(false), 1, 8))) -- Rohog wants capitals
+end
+
+-- Everyone who isn't recorded. Their device measures a few numbers, and this keeps the last ones until they leave.
+type Counted = { id: string, started: number, device: string, facts: { [string]: any } }
+local counted: { [Player]: Counted } = {}
+
+local getList: () -> () -- see Models and pictures
+local function begin(player: Player, recorded: boolean, device: string)
+	if sessions[player] or counted[player] or player.Parent ~= Players then
 		return
 	end
-	local id = string.upper(string.sub(HttpService:GenerateGUID(false), 1, 8)) -- Rohog wants capitals
-	sessions[player] = {
-		id = id,
-		started = os.clock(),
-		head = HttpService:JSONEncode({
-			session = {
-				id = id,
-				game = game.Name,
-				placeId = game.PlaceId,
-				version = game.PlaceVersion,
-				studio = RunService:IsStudio(),
-				startedAt = os.time(),
-			},
-		}) .. "\n",
-		parts = { { full = os.clock(), list = {}, bytes = 0 } },
-		stopped = false,
-		keyAt = 0,
-	}
-	remote:FireClient(player, "start")
-	-- Roblox says whether this player is new here or spends a lot. Only that word is kept.
-	task.spawn(function()
-		local ok, about = pcall(function()
-			return (AnalyticsService :: any):GetPlayerSegmentsAsync(player)
-		end)
-		if ok and about and about.HasData then
-			local status = tostring(about.UserNewReturningStatus and about.UserNewReturningStatus.Name)
-			local group = if about.ActivePayerStatus and about.ActivePayerStatus.Name == "Top15Percent" then "spender" elseif status == "New" then "new" elseif status == "Returning" then "returning" else nil
-			if group and player.Parent then
-				remote:FireClient(player, "group", group)
-			end
+	local id = newId()
+	if recorded then
+		sessions[player] = {
+			id = id,
+			started = os.clock(),
+			window = told.window,
+			head = HttpService:JSONEncode({
+				session = {
+					id = id,
+					game = game.Name,
+					placeId = game.PlaceId,
+					version = game.PlaceVersion,
+					studio = RunService:IsStudio(),
+					startedAt = os.time(),
+					picked = if newer and told.share < 1 and not RunService:IsStudio() then told.share else nil, -- so Rohog doesn't pick once more
+				},
+			}) .. "\n",
+			parts = { { full = os.clock(), list = {}, bytes = 0 } },
+			stopped = false,
+			keyAt = 0,
+		}
+		remote:FireClient(player, "start", { worldRate = told.worldRate, playerRate = told.playerRate, worldLimit = told.worldLimit, modelGap = told.modelGap, work = told.work, record = told.record })
+		if not listed then
+			task.spawn(getList)
 		end
-	end)
+	else
+		counted[player] = { id = id, started = os.clock(), device = device, facts = {} }
+		remote:FireClient(player, "count")
+	end
 end
 
 ---------------------------------------------------------------------------- Models and pictures
@@ -307,13 +365,29 @@ local function pass(player: Player, key: string)
 end
 
 local function keep(key: string, data: string)
+	if not told.on then
+		return -- switched off while this was being read
+	end
 	known[key] = true
 	askers[key], holder[key], slices[key] = nil, nil, nil
 	table.insert(outbox, { key = key, data = data })
 	outboxBytes += #data
 end
 
+-- What players ask while the list of what Rohog has is on its way waits for it, or models would be sent twice.
+type Ask = { player: Player, list: { any }, order: any }
+local MOST_HELD = 500
+local held: { Ask } = {}
+local startReaders: () -> ()
+
 local function onAsk(player: Player, list: { any }, order: any)
+	if not listed then
+		if #held < MOST_HELD then
+			table.insert(held, { player = player, list = list, order = order })
+		end
+		return
+	end
+	startReaders()
 	-- How near it is to the player. Only for what is really on a list here.
 	local function rankAs(name: string, index: number)
 		local rank = if type(order) == "table" then tonumber(order[index]) or 1000 else 1000
@@ -371,6 +445,32 @@ local function onAsk(player: Player, list: { any }, order: any)
 		end
 	end
 	assign(player)
+end
+
+local getting = false
+local switchOff: () -> ()
+function getList()
+	if getting then
+		return
+	end
+	getting = true
+	local pause = 2
+	while told.on and not listed and not connect(true, true) do
+		task.wait(pause)
+		pause = math.min(pause * 2, 60)
+	end
+	getting = false
+	if not told.on then
+		switchOff()
+		return
+	end
+	local asks = held
+	held = {}
+	for _, one in asks do
+		if sessions[one.player] then
+			onAsk(one.player, one.list, one.order)
+		end
+	end
 end
 
 local function onShape(player: Player, key: any, index: any, count: any, slice: any)
@@ -597,7 +697,7 @@ local function readOne(key: string): boolean
 	return ok and fine
 end
 
-for _ = 1, READERS do
+local function reader()
 	task.spawn(function()
 		while true do
 			if #reading == 0 or outboxBytes > MAX_OUTBOX then
@@ -626,16 +726,102 @@ for _ = 1, READERS do
 	end)
 end
 
---------------------------------------------------------------------------------------- Running
-
-local function pick(player: Player)
-	if ready and not sessions[player] and math.random() < share then
-		begin(player)
+local readersOn = false
+function startReaders() -- a server that records nobody never needs them
+	if not readersOn then
+		readersOn = true
+		for _ = 1, READERS do
+			reader()
+		end
 	end
 end
 
--- Players who say they are ready before Rohog has answered are picked once it has.
-local early: { [Player]: boolean } = {}
+------------------------------------------------------------------------------------- Counting
+
+-- Players who weren't recorded, and how long those stayed who left before Rohog had started on their device: no name, no ID.
+-- Both are small lists that go to Rohog every few minutes (countEvery), and when the server closes.
+local MOST_AT_ONCE = 1000
+local MOST_COUNTED = 5000 -- kept while Rohog can't be reached
+local gone: { any } = {}
+local tooSoon: { number } = {}
+local soonId: string? = nil -- the name of the list on its way. Sent again it has the same one, so it can't count twice.
+local soonCount = 0
+local joined: { [Player]: number } = {}
+local closing = false
+
+local function tell(path: string, what: any): (boolean, boolean) -- whether that is done, and whether Rohog could be reached
+	local answer = request("POST", path, HttpService:JSONEncode(what), "application/json")
+	local refused = answer.StatusCode == 400 or answer.StatusCode == 404 or answer.StatusCode == 413
+	return answer.Success or refused, answer.Success
+end
+local telling = false
+local function sendCounts(): boolean
+	if telling then
+		return false
+	end
+	telling = true
+	local fine = true
+	while fine and told.on and #gone > 0 do
+		local list = gone
+		local count = math.min(#list, MOST_AT_ONCE)
+		fine = tell("/v1/sessions", table.move(list, 1, count, 1, {}))
+		if fine and list == gone then
+			gone = table.move(gone, count + 1, #gone, 1, {})
+		end
+	end
+	while fine and told.on and #tooSoon > 0 do
+		local list = tooSoon
+		if not soonId then
+			soonId, soonCount = newId(), math.min(#list, MOST_AT_ONCE)
+		end
+		fine = tell("/v1/early", { id = soonId, seconds = table.move(list, 1, soonCount, 1, {}) })
+		if fine and list == tooSoon then
+			tooSoon = table.move(tooSoon, soonCount + 1, #tooSoon, 1, {})
+			soonId = nil
+		end
+	end
+	telling = false
+	return fine
+end
+
+-- What a device says about itself is only used if it makes sense.
+local function facts(player: Player, sent: any, device: any)
+	local one = counted[player]
+	if not one or type(sent) ~= "table" then
+		return
+	end
+	for _, name in { "avgFps", "lowFps", "memoryMb", "errors" } do
+		local value = sent[name]
+		if type(value) == "number" and value >= 0 and value < 1e6 then
+			one.facts[name] = value
+		end
+	end
+	if device == "touch" or device == "desktop" then
+		one.device = device
+	end
+end
+
+--------------------------------------------------------------------------------------- Running
+
+-- Players who say they are ready before Rohog has answered are picked once it has. The value is their kind of device.
+local early: { [Player]: string } = {}
+
+local function pick(player: Player)
+	if not ready or not told.on or sessions[player] or counted[player] then
+		return
+	end
+	local recorded = math.random() < told.share or newer and RunService:IsStudio()
+	if recorded or newer then
+		begin(player, recorded, early[player] or "desktop")
+	end
+end
+
+Players.PlayerAdded:Connect(function(player: Player)
+	if told.on or not ready then
+		joined[player] = os.clock()
+	end
+end)
+
 remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown, b: unknown, c: unknown, d: unknown)
 	if player.Parent ~= Players then
 		return -- the last words of someone who has already left
@@ -651,9 +837,13 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 	if what == "ready" then
 		if early[player] == nil then
-			early[player] = true
+			early[player] = if a == "touch" then "touch" else "desktop"
+			joined[player] = nil
 			pick(player)
 		end
+		return
+	elseif what == "facts" then
+		facts(player, a, b)
 		return
 	end
 	local session = sessions[player]
@@ -662,7 +852,9 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 	if what == "log" and type(a) == "buffer" then
 		if buffer.len(a) <= MAX_MESSAGE then
-			add(session, buffer.tostring(a))
+			if add(session, buffer.tostring(a)) then
+				remote:FireClient(player, "stop") -- no use in going on
+			end
 		end
 	elseif what == "key" then
 		if session.parts[#session.parts].full and os.clock() - session.keyAt >= KEY_GAP then
@@ -678,8 +870,18 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 end)
 
-local function finish(player: Player, why: string)
+local function finish(player: Player, why: string, byThemselves: boolean?)
+	local device = early[player] or "desktop"
 	early[player] = nil
+	local since, one = joined[player], counted[player]
+	joined[player], counted[player] = nil, nil
+	-- Only someone who left by themselves: not when they were kicked, and not when the server closes.
+	if since and byThemselves and not closing and ready and newer and told.on and not RunService:IsStudio() and #tooSoon < MOST_COUNTED then
+		table.insert(tooSoon, math.round((os.clock() - since) * 10) / 10)
+	end
+	if one and #gone < MOST_COUNTED then
+		table.insert(gone, { id = one.id, leftAt = math.round((os.clock() - one.started) * 10) / 10, why = why, device = one.device, studio = RunService:IsStudio(), facts = one.facts })
+	end
 	for key, who in holder do
 		if who == player then
 			holder[key], slices[key] = nil, nil
@@ -700,7 +902,10 @@ local function finish(player: Player, why: string)
 	local session = sessions[player]
 	if session then
 		sessions[player] = nil
-		submit(session, why)
+		-- One whose recording was dropped still played, so it counts like the others.
+		if not submit(session, why) and newer and #gone < MOST_COUNTED then
+			table.insert(gone, { id = session.id, leftAt = math.round((os.clock() - session.started) * 10) / 10, why = why, device = device, studio = RunService:IsStudio() })
+		end
 	end
 	for other in sessions do
 		assign(other)
@@ -708,7 +913,7 @@ local function finish(player: Player, why: string)
 end
 
 Players.PlayerRemoving:Connect(function(player: Player, reason: Enum.PlayerExitReason?)
-	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left")
+	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left", reason == nil or reason == Enum.PlayerExitReason.Unknown)
 end)
 
 -- Models and pictures go together, as many as fit in one request: the length of the key, the key, the length of
@@ -736,6 +941,7 @@ end
 local mailing = false
 local function mail(): boolean
 	mailing = true
+	local sending = outbox
 	local count, size, parts = 0, 0, {}
 	for _, item in outbox do
 		if count > 0 and (not together or size + #item.data + 32 > MAX_BODY) then
@@ -749,7 +955,9 @@ local function mail(): boolean
 		then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
 		else single(outbox[1])
 	mailing = false
-	if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
+	if outbox ~= sending then
+		return true -- thrown away meanwhile, see switchOff
+	elseif together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
 		together = false
 		return true -- one by one from now on
 	end
@@ -772,12 +980,45 @@ local function mail(): boolean
 	return true
 end
 
+-- Rohog was switched off for this game. Recordings under way are thrown away, the devices stop, and nothing is sent any more. Only
+-- the settings are still asked for, and when it's on again the next player who joins is the first one.
+function switchOff()
+	for player, session in sessions do
+		session.stopped, session.parts = true, {}
+		remote:FireClient(player, "stop")
+	end
+	for player in counted do
+		remote:FireClient(player, "stop")
+	end
+	sessions, counted, joined = {}, {}, {}
+	queue, waiting, gone, tooSoon, soonId = {}, 0, {}, {}, nil
+	for _, item in outbox do
+		known[item.key], queuedRead[item.key] = nil, nil
+	end
+	for _, key in reading do
+		queuedRead[key] = nil
+	end
+	outbox, outboxBytes, reading = {}, 0, {}
+	held = {}
+	askers, holder, slices, after, drawnBy, ranks = {}, {}, {}, {}, {}, {}
+end
+
 -- Roblox gives a closing server 30 seconds.
 game:BindToClose(function()
-	for player in table.clone(sessions) do
-		finish(player, if RunService:IsStudio() then "left" else "shutdown")
+	closing = true
+	for _, list in { sessions, counted } :: { any } do
+		for player in table.clone(list) do
+			finish(player, if RunService:IsStudio() then "left" else "shutdown")
+		end
 	end
 	local limit = os.clock() + 25
+	local counting = true
+	task.spawn(function()
+		while not sendCounts() and os.clock() < limit do
+			task.wait(0.5)
+		end
+		counting = false
+	end)
 	while (#queue > 0 or posting) and os.clock() < limit do
 		if not post() then
 			task.wait(0.5)
@@ -791,19 +1032,43 @@ game:BindToClose(function()
 			task.wait(0.5)
 		end
 	end
+	while counting and os.clock() < limit do
+		task.wait(0.1)
+	end
 end)
 
-ready = connect()
+ready = connect(false, RUSH) -- in Studio everyone is recorded, so the list is needed anyway
 while not ready do
 	if RunService:IsStudio() then
 		return
 	end
 	task.wait(120)
-	ready = connect()
+	ready = connect(false, RUSH)
 end
 print("[Rohog] Connected to " .. ADDRESS)
 for player in table.clone(early) do
 	pick(player)
+end
+if not told.on then
+	switchOff() -- whoever is here already isn't counted later
+end
+
+if newer then
+	task.spawn(function()
+		while true do
+			task.wait(told.every * (0.9 + math.random() * 0.2)) -- so servers that started together don't keep asking together
+			local was = told.on
+			if connect(true) and was and not told.on then
+				switchOff()
+			end
+		end
+	end)
+	task.spawn(function()
+		while true do
+			task.wait(told.countEvery * (0.9 + math.random() * 0.2))
+			sendCounts()
+		end
+	end)
 end
 
 task.spawn(function()

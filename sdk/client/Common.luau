@@ -9,25 +9,37 @@ local gameEvent = root:WaitForChild("GameEvent") :: BindableEvent
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
+local Start = require(script.Parent.Start)
+local told = Start.told()
+local facts = Start.facts
+
 -- What to record. Each can be changed without touching this file, by an attribute with the same name on the
--- Rohog folder.
+-- Rohog folder. Rohog can also switch a part off or make it lighter for a while, but never turns on what the game's maker turned off.
 local function setting(name: string, usual: any): any
 	local value = root:GetAttribute(name)
 	return if value == nil then usual else value
 end
-local RECORD_WORLD = setting("RecordWorld", true) -- parts, models, ground
-local RECORD_LIGHTING = setting("RecordLighting", true) -- sun, sky, fog, effects and lamps
-local RECORD_EFFECTS = setting("RecordEffects", true) -- beams, trails, outlines and particles
-local RECORD_SIGNS = setting("RecordSigns", true) -- screens fixed to parts
-local RECORD_UI = setting("RecordUi", true) -- the player's screen, and labels that float over things
-local RECORD_INPUT = setting("RecordInput", true) -- taps, keys and cursor
-local RECORD_ERRORS = setting("RecordErrors", true) -- what went wrong in the game's own scripts on this device
-local RECORD_PLAYERS = setting("RecordPlayers", true) -- players, characters and anything with bones
-local WORLD_EVERY = 1 / setting("WorldRate", 3) -- seconds between looks at what moves
-local BODY_EVERY = 1 / setting("PlayerRate", 10) -- the same for how players' bodies move
+local parts = if type(told.record) == "table" then told.record else {}
+local function wanted(name: string, part: string): boolean
+	return setting(name, true) and parts[part] ~= false
+end
+local function atMost(name: string, key: string, usual: number): number
+	local own, most = setting(name, usual), tonumber(told[key]) or usual
+	return if most < usual then math.min(own, most) else own
+end
+local RECORD_WORLD = wanted("RecordWorld", "world") -- parts, models, ground
+local RECORD_LIGHTING = wanted("RecordLighting", "lighting") -- sun, sky, fog, effects and lamps
+local RECORD_EFFECTS = wanted("RecordEffects", "effects") -- beams, trails, outlines and particles
+local RECORD_SIGNS = wanted("RecordSigns", "signs") -- screens fixed to parts
+local RECORD_UI = wanted("RecordUi", "ui") -- the player's screen, and labels that float over things
+local RECORD_INPUT = wanted("RecordInput", "input") -- taps, keys and cursor
+local RECORD_ERRORS = wanted("RecordErrors", "errors") -- what went wrong in the game's own scripts on this device
+local RECORD_PLAYERS = wanted("RecordPlayers", "players") -- players, characters and anything with bones
+local WORLD_EVERY = 1 / atMost("WorldRate", "worldRate", 3) -- seconds between looks at what moves
+local BODY_EVERY = 1 / atMost("PlayerRate", "playerRate", 10) -- the same for how players' bodies move
 
 local SAMPLE = 0.1 -- seconds between UI and cursor samples
-local WORLD_LIMIT = setting("WorldLimit", 12000) -- most parts to save
+local WORLD_LIMIT = atMost("WorldLimit", "worldLimit", 12000) -- most parts to save
 local MOVING_LIMIT = 100 -- most parts whose movement is noted in one frame
 local MESH_POINTS = 40000 -- largest code-built mesh to copy
 local SLICE = 24000 -- bytes per message when a shape is sent
@@ -48,25 +60,6 @@ local SAVE_TIME = 0.0015 -- seconds per frame spent saving new parts
 
 local KEY_EVERY = 60 -- seconds between full pictures. The game server keeps the last one that covers a whole replay.
 
--- Numbers about the whole session, while everything else only covers its end.
-local facts = { avgFps = 60, lowFps = 1000, memoryMb = 0, errors = 0, recorderErrors = 0, group = "unknown" }
-
--- The server picks who is recorded, and picks nobody while Rohog can't be reached.
-do
-	local picked = false
-	remote.OnClientEvent:Connect(function(what: string, group: any)
-		if what == "start" then
-			picked = true
-		elseif what == "group" then
-			facts.group = group -- new, returning or spender
-		end
-	end)
-	remote:FireServer("ready")
-	while not picked do
-		task.wait(0.05)
-	end
-end
-
 local started = os.clock()
 
 type Batch = { ui: { any }, world: { any }, skins: { any }, uses: { any }, log: { any }, stats: { any }, camera: { any }, facts: any? }
@@ -79,6 +72,11 @@ end
 local hub = {
 	slice = 0.0015, -- seconds a frame for reading models
 	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, worked = 0, opening = 0, sentBytes = 0,
+	workedAt = 0, allow = 0.0025, rough = false, -- see room
+	slow = false, -- the device can't keep up with the game at the moment, as most phones right after joining
+	modelGap = math.clamp(tonumber(told.modelGap) or 1, 1, 30), -- frames from one opened model to the next while the device is slow
+	work = math.clamp(tonumber(told.work) or 2.5, 0.5, 2.5) / 1000, -- seconds a frame for work that can wait. Both are set by Rohog
+	menuOpen = false, -- Roblox's own menu, where players leave
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -> any)?, lit = nil :: any,
 	timing = if root:GetAttribute("Timing") then {} else nil :: { [string]: { number } }?, -- see spent
@@ -538,6 +536,21 @@ local function spent(name: string, took: number)
 	end
 end
 
+-- Work that can wait shares one allowance a frame, so that jobs which are each short don't pile up in the same frame, as they
+-- would right after joining. When the game itself just had a long frame (hub.rough) there is less. Everyone always gets a little.
+local function room(most: number): number
+	return math.clamp(hub.allow - (hub.worked - hub.workedAt), 0.0002, most)
+end
+-- The next frame with room for more, a few frames from now at the latest.
+local function breather()
+	for _ = 1, if RUSH then 1 else 6 do
+		task.wait()
+		if not hub.rough and hub.worked - hub.workedAt < hub.allow then
+			return
+		end
+	end
+end
+
 -- What goes wrong in the game's own scripts on this device: when, in which script, on which line, and what it said.
 -- The same line failing again within one batch (about a second) only raises count, so a script that fails every frame
 -- stays one short row a second and the replay still shows how long it went on. facts.errors counts every one.
@@ -637,5 +650,5 @@ return {
 	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,
 	want = want, pictureId = pictureId, newBatch = newBatch, log = log, trouble = trouble, newId = newId,
 	clean = clean, hideNames = hideNames, holdsName = holdsName, rows = rows, noticePerson = noticePerson, kinds = kinds, kindOf = kindOf, hidePeople = hidePeople,
-	place = place, pack = pack, spent = spent,
+	place = place, pack = pack, spent = spent, room = room, breather = breather,
 }

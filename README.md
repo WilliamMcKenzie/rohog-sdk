@@ -14,13 +14,15 @@ For each recorded player, until they leave:
 - **Input:** clicks, taps, cursor movement, and keys pressed outside text boxes.
 - **Performance:** FPS, memory, freezes, and the recorder's own cost.
 - **Errors:** errors in the game's scripts on the player's device, with script name, line and message.
-- **The session:** the game's name, place ID and version, when it started, how long it lasted, whether it was a Studio test, touch or desktop, and whether Roblox calls the player new, returning or a top spender.
+- **The session:** the game's name, place ID and version, when it started, how long it lasted, whether it was a Studio test, how the player left, and touch or desktop.
 
 Models and pictures the game uses are also sent, once each, so replays can show them.
 
 It doesn't record sound, voice, or the chat window. Of Roblox's own menu it only saves when it was open and where the mouse or a tap was, so a replay can show how a player left.
 
-**How much is sent:** the game server holds each recording in memory and sends it when the player leaves. It sends at least the last 15 seconds, and usually up to about 80, because a replay has to start from a full picture and those are made once a minute. The Rohog server sets the length and the share of players to record. Average and lowest FPS, highest memory and the error count cover the whole session.
+**Who is recorded:** Rohog's server sets the share of players, and the game server picks when each one joins. In a Studio test everyone is recorded. Of a player who isn't picked, only these numbers are sent: how long they stayed, how they left, touch or desktop, average and lowest FPS, highest memory, and how many errors there were. Players who leave while the game is still loading are only counted, by how many seconds they stayed.
+
+**How much is sent:** the game server holds each recording in memory and sends it when the player leaves. It sends at least the last 15 seconds, and usually up to about 80, because a replay has to start from a full picture and those are made once a minute. The Rohog server sets the length. Average and lowest FPS, highest memory and the error count cover the whole session.
 
 ## What it hides
 
@@ -92,6 +94,8 @@ Add these as attributes on the `Rohog` folder. All are optional.
 | `PlayerRate` | `10` | looks at characters per second |
 | `WorldLimit` | `12000` | most parts to record |
 
+Rohog's server can also make recording lighter or turn it off, for example if it turns out to slow a game down. It can't turn on anything you turned off here, and it can't change the recorder's code. To get a newer recorder, you add it again yourself.
+
 To mark a moment of your own, from a LocalScript:
 
 ```lua
@@ -103,7 +107,8 @@ Event names keep their underscores. Names of players who are or were in the serv
 
 ## What it costs your game
 
-- **Requests:** at most about 90 a minute per server, out of the 500 Roblox allows. About 60 are for recordings and 30 for new models and pictures. In a Studio test, models and pictures can take up to about 240 a minute.
+- **Requests:** at most about 90 a minute per server, out of the 500 Roblox allows. About 60 are for recordings and 30 for new models and pictures. In a Studio test, models and pictures can take up to about 240 a minute. Settings and the numbers of players who aren't recorded add about one every few minutes.
+- **On phones:** on a Galaxy S10, in a game with about 500 models made by scripts, a recorded player got about 10 more short stutters in the first 25 seconds (50 instead of 40). For a player who wasn't recorded there was no measurable difference. This was measured with a slightly older version.
 - **Memory on the server:** at most 8 MB per player. A longer recording is dropped.
 - **If Rohog can't be reached** when a server starts, nobody is recorded. It tries again every two minutes, or not at all in Studio.
 
@@ -119,7 +124,8 @@ The recording is made on the player's device, so someone who tampers with their 
 
 ## Files
 
-- `sdk/Recorder.server.luau` picks who is recorded, holds the recordings and sends them.
+- `sdk/Recorder.server.luau` picks who is recorded, holds the recordings and sends them, and counts everyone else.
+- `sdk/client/Start.luau` runs first on the player's device. For players who aren't recorded, it's the only part that runs.
 - `sdk/Recorder.client.luau` and `sdk/client/` watch the game on the player's device. Hiding names is in `sdk/client/Common.luau`.
 - `sdk/Rohog.luau` is the `Api` module for your own events.
 - `sdk/build.py` packs it all into one file. Without an address and key it makes `Rohog.rbxmx`.

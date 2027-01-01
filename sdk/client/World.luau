@@ -535,7 +535,8 @@ local function scanWorld()
 			end
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.loose, #told.loose) do
+	local share = if hub.slow then 2 else 1 -- these rounds find what nothing told us about, so they can take twice as long
+	for _ = 1, math.min(PER_FRAME.loose // share, #told.loose) do
 		told.at = if told.at > #told.loose then 1 else told.at
 		local part = told.loose[told.at]
 		local tracked = world[part]
@@ -550,7 +551,7 @@ local function scanWorld()
 			end
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.places, #order) do
+	for _ = 1, math.min(PER_FRAME.places // share, #order) do
 		if told.sweep > #order then
 			told.sweep = 1
 		end
@@ -570,9 +571,10 @@ local function scanWorld()
 	if away then
 		log({ t = exactly(), ["do"] = "world.move", to = away })
 	end
+	local most = Common.room(SAVE_TIME)
 	for _ = 1, 40 do
 		local part = waiting[told.waiting]
-		if not part or os.clock() - began > SAVE_TIME then
+		if not part or os.clock() - began > most then
 			break
 		end
 		waiting[told.waiting] = false :: any -- not nil: with holes at its start, Lua no longer knows where a list ends
@@ -583,7 +585,7 @@ local function scanWorld()
 		table.clear(waiting)
 		told.waiting = 1
 	end
-	for _ = 1, math.min(PER_FRAME.unseen, #unseen) do
+	for _ = 1, math.min(PER_FRAME.unseen // share, #unseen) do
 		if told.unseen > #unseen then
 			told.unseen = 1
 		end
@@ -595,14 +597,14 @@ local function scanWorld()
 			if shows then
 				savePart(part)
 			end
-			if #unseen == 0 or os.clock() - began > SAVE_TIME then
+			if #unseen == 0 or os.clock() - began > most then
 				break
 			end
 		else
 			told.unseen += 1
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.looks, #order) do
+	for _ = 1, math.min(PER_FRAME.looks // share, #order) do
 		if cursor > #order then
 			cursor = 1
 		end

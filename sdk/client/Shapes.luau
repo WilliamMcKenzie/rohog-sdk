@@ -8,7 +8,7 @@ local Common = require(script.Parent.Common)
 local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
 local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
 local RUSH = Common.RUSH
-local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
+local pack, spent, askNow = Common.pack, Common.spent, Common.ask -- wantScan has an ask of its own
 
 -- Shapes go by a key made from their content, so every session and every player agrees on it.
 -- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
@@ -37,7 +37,7 @@ end
 -- Models a game builds in code have no asset ID, so their shape is read once and saved.
 -- Copies share the same content, which is how they are told apart.
 local built: { [string]: { { content: any, id: string, kept: boolean?, idle: boolean? } } } = {} -- kept: also shown in the UI
-local readQueue: { { id: string, content: any, rank: number } } = {}
+local readQueue: { { id: string, content: any, rank: number, part: BasePart?, score: number? } } = {}
 local function builtMesh(part: any): string
 	local ok, size = pcall(function()
 		return tostring(part.MeshSize)
@@ -52,7 +52,7 @@ local function builtMesh(part: any): string
 	end
 	local id = "m" .. newId()
 	table.insert(built[shelf], { content = part.MeshContent, id = id, kept = not part:IsDescendantOf(workspace) })
-	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
+	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank, part = part })
 	return id
 end
 
@@ -312,42 +312,98 @@ local function work(job: () -> ())
 	end
 end
 
--- Names each new model, one a frame. In a rush, as many as fit in a few milliseconds.
+-- Names each new model, the largest on screen first. To tell models apart they have to be opened, and the time Roblox takes for
+-- that comes on top of ours and can't be measured here: about 0.3 ms on a fast computer, several times that on a phone. So one a
+-- frame. While the device can't keep up, Rohog can ask for a larger gap (modelGap). That is easier on a phone, but somebody who
+-- leaves early then has grey boxes in the replay. What stands out on screen never waits longer than every other frame.
+-- In a rush, as many as fit in a few milliseconds. In Roblox's menu nobody plays and the player may be about to leave, so there
+-- MENU_AT_ONCE are opened at the same time.
+local STANDS_OUT = -1 -- a score: in front of the camera, and a quarter as large as it is far away
+local MENU_AT_ONCE = 6
+local lastScore = 0
+-- The camera moves on while they wait, such as in an intro, so their order is worked out again twice a second: how large each one
+-- is from here, and what is in front of the camera first.
+local sortedAt = 0
+local function sortQueue()
+	local camera = workspace.CurrentCamera
+	if not camera or os.clock() - sortedAt < 0.5 then
+		return
+	end
+	sortedAt = os.clock()
+	local eye, look = camera.CFrame.Position, camera.CFrame.LookVector
+	for _, one in readQueue do
+		local part = one.part
+		if part and part:IsDescendantOf(workspace) then
+			local away, size = part.Position - eye, part.Size.Magnitude
+			one.score = if one.rank <= 1 then -math.huge else -size / (away.Magnitude + 5) * (if away:Dot(look) > -size then 4 else 1)
+		else
+			one.score = nil
+		end
+	end
+	spent("sort", os.clock() - sortedAt)
+end
+local function nameOne(): boolean
+	sortQueue()
+	local first, best = 1, math.huge
+	for index, one in readQueue do
+		local score = one.score or (if one.rank <= 1 then -math.huge else -1 / one.rank) -- the player's own things and the UI come first
+		if score < best then
+			first, best = index, score
+		end
+	end
+	lastScore = best
+	local read = table.remove(readQueue, first)
+	if not read then
+		return false
+	end
+	local ok, problem = pcall(function()
+		local mesh = openMesh(read.content)
+		local before = os.clock()
+		local fine, key = pcall(meshKey, mesh)
+		spent("names", os.clock() - before)
+		closeMesh(mesh, read.content)
+		if not fine then
+			error(key, 0)
+		end
+		shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
+		use(read.id, key)
+		want(key, read.rank)
+		if read.rank < 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+			askNow()
+		end
+	end)
+	if not ok then
+		if spare[read.id] then
+			spare[read.id]()
+		end
+		trouble("model", problem)
+	end
+	spare[read.id] = nil
+	return true
+end
 work(function()
 	local began = os.clock()
 	while true do
-		local first = 1
-		for index, one in readQueue do
-			if one.rank < readQueue[first].rank then
-				first = index
+		if hub.menuOpen and not RUSH then
+			for _ = 2, math.min(MENU_AT_ONCE, #readQueue) do
+				task.spawn(nameOne)
 			end
 		end
-		local read = table.remove(readQueue, first)
-		if read then
-			local ok, problem = pcall(function()
-				local mesh = openMesh(read.content)
-				local fine, key = pcall(meshKey, mesh)
-				closeMesh(mesh, read.content)
-				if not fine then
-					error(key, 0)
-				end
-				shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
-				use(read.id, key)
-				want(key, read.rank)
-				if read.rank < 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
-					askNow()
-				end
-			end)
-			if not ok then
-				if spare[read.id] then
-					spare[read.id]()
-				end
-				trouble("model", problem)
-			end
-			spare[read.id] = nil
-		end
+		local read = nameOne()
 		if not RUSH or not read or os.clock() - began > hub.slice then
-			task.wait(if read then 0 else 0.1)
+			if not read then
+				task.wait(0.1)
+			elseif hub.menuOpen then
+				task.wait()
+			else
+				Common.breather()
+				for _ = 2, if not hub.slow then 1 elseif lastScore < STANDS_OUT then math.min(2, hub.modelGap) else hub.modelGap do
+					task.wait()
+					if hub.menuOpen or not hub.slow then
+						break
+					end
+				end
+			end
 			began = os.clock()
 		end
 	end

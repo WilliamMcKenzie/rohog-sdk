@@ -30,7 +30,7 @@ parts = "".join([
     item("BindableEvent", "GameEvent"),
     item("Script", "Server", source("Recorder.server.luau") + '<token name="RunContext">1</token>'),
     item("Script", "Client", source("Recorder.client.luau") + '<token name="RunContext">2</token>',
-        "".join(item("ModuleScript", name, source(f"client/{name}.luau")) for name in ("Common", "Shapes", "Screen", "Reshaped", "World", "Effects"))),
+        "".join(item("ModuleScript", name, source(f"client/{name}.luau")) for name in ("Start", "Common", "Shapes", "Screen", "Reshaped", "World", "Effects"))),
     item("ModuleScript", "Api", source("Rohog.luau")),
 ])
 out = here.parent / ("Rohog.private.rbxmx" if key else "Rohog.rbxmx")

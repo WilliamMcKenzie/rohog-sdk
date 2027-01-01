@@ -1,7 +1,6 @@
 <roblox version="4"><Item class="Folder" referent="RRohog"><Properties><string name="Name">Rohog</string></Properties><Item class="RemoteEvent" referent="RSend"><Properties><string name="Name">Send</string></Properties></Item><Item class="BindableEvent" referent="RGameEvent"><Properties><string name="Name">GameEvent</string></Properties></Item><Item class="Script" referent="RServer"><Properties><string name="Name">Server</string><ProtectedString name="Source">--!strict
--- Rohog recorder, server side. Holds the last moments of each player in memory and posts them to
--- Rohog when that player leaves. Nothing else about a session is sent.
-local AnalyticsService = game:GetService("AnalyticsService")
+-- Rohog recorder, server side. Holds the last moments of each recorded player in memory and posts them to
+-- Rohog when that player leaves. Of everyone else it only sends how long they played and a few numbers such as FPS.
 local AssetService = game:GetService("AssetService")
 local EncodingService = game:GetService("EncodingService")
 local HttpService = game:GetService("HttpService")
@@ -10,6 +9,7 @@ local RunService = game:GetService("RunService")
 
 local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
 local KEY = "" -- lets this game send recordings. It can't read any.
+local VERSION = 22 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
 
 -- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
 -- plus one every two seconds while new models and pictures are saved.
@@ -37,11 +37,14 @@ local PER_PIECE = 64 -- bytes a piece of a recording takes besides its data
 local root = script.Parent
 local remote = root:WaitForChild("Send") :: RemoteEvent
 
-local function request(method: string, path: string, body: string?, kind: string?): any
+local function request(method: string, path: string, body: string?, kind: string?, more: { [string]: string }?): any
 	local ok, answer = pcall(function()
 		local headers: { [string]: string } = { ["Authorization"] = "Bearer " .. KEY }
 		if kind then
 			headers["Content-Type"] = kind
+		end
+		for name, value in more or {} do
+			headers[name] = value
 		end
 		return HttpService:RequestAsync({
 			Url = ADDRESS .. path,
@@ -58,25 +61,67 @@ end
 
 ------------------------------------------------------------------------------------- Settings
 
--- What Rohog already has, and how many players to record. Asked once, when the server starts.
+-- What Rohog already has, and how to record. Asked when the server starts and every few minutes after that, so Rohog can make
+-- recording lighter, or stop it, without anyone updating their game. New values count for players who join after them.
+type Told = { on: boolean, share: number, window: number, every: number, countEvery: number, worldRate: number, playerRate: number, worldLimit: number, modelGap: number, work: number, record: { [string]: boolean } }
+-- The list of what it has can be long, so that is only asked for once somebody is picked. Until then `listed` is false.
 local known: { [string]: boolean } = {}
-local share = 0
-local window = 15 -- seconds kept before a player leaves
+local listed = false
+local told: Told = { on = false, share = 0, window = 15, every = 300, countEvery = 300, worldRate = 3, playerRate = 10, worldLimit = 12000, modelGap = 1, work = 2.5, record = {} }
 local ready = false
-local function connect(): boolean
-	local answer = request("GET", "/v1/settings")
+local newer = false -- whether this Rohog knows settings at all. An older one only has share and window, and is asked once.
+
+-- A mistake on Rohog's side can't hurt a game: what is out of range counts as the usual value, and none is above what was usual before.
+local function within(value: any, usual: number, low: number, high: number): number
+	return if type(value) == "number" and value &gt;= low and value &lt;= high then value else usual
+end
+local function read(settings: any)
+	for _, key in if type(settings.have) == "table" then settings.have else {} do
+		known[key] = true
+	end
+	listed = listed or type(settings.have) == "table"
+	newer = type(settings.on) == "boolean"
+	if not newer then
+		told.share = within(settings.share, 0, 0, 1)
+		told.on = told.share &gt; 0
+		told.window = math.clamp(tonumber(settings.window) or 15, 5, 300)
+		return
+	end
+	local record = {}
+	for _, part in { "world", "lighting", "effects", "signs", "ui", "input", "errors", "players" } do
+		record[part] = not (type(settings.record) == "table" and settings.record[part] == false)
+	end
+	told = {
+		on = settings.on,
+		share = within(settings.share, 1, 0, 1),
+		window = within(settings.window, 15, 5, 30),
+		every = within(settings.every, 300, 60, 3600),
+		countEvery = within(settings.countEvery, 300, 60, 900),
+		worldRate = within(settings.worldRate, 3, 1, 3),
+		playerRate = within(settings.playerRate, 10, 2, 10),
+		worldLimit = within(settings.worldLimit, 12000, 500, 12000),
+		modelGap = within(settings.modelGap, 1, 1, 30),
+		work = within(settings.work, 2.5, 0.5, 2.5),
+		record = record,
+	}
+end
+
+local function connect(again: boolean?, list: boolean?): boolean
+	local headers = { ["Rohog-Recorder"] = tostring(VERSION) }
+	if not list then
+		headers["Rohog-Again"] = "1" -- without the list. An older Rohog always gives it.
+	end
+	local answer = request("GET", "/v1/settings", nil, nil, headers)
 	if answer.Success then
 		local ok, settings = pcall(function()
 			return HttpService:JSONDecode(answer.Body)
 		end)
 		if ok and type(settings) == "table" then
-			for _, key in settings.have or {} do
-				known[key] = true
-			end
-			share = tonumber(settings.share) or 0
-			window = math.clamp(tonumber(settings.window) or 15, 5, 300)
+			read(settings)
 			return true
 		end
+	elseif again then
+		return false -- the last settings stay, and it's asked again next time
 	elseif string.find(tostring(answer.Body), "not enabled") then
 		warn("[Rohog] Turn on Game Settings &gt; Security &gt; Allow HTTP Requests, then press Play again.")
 	elseif answer.StatusCode == 401 then
@@ -92,19 +137,19 @@ end
 -- A session is a list of parts. Each part starts with the whole picture at that moment, so older
 -- parts can go once a newer one covers the window.
 type Part = { full: number?, list: { string }, bytes: number }
-type Session = { id: string, started: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
+type Session = { id: string, started: number, window: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
 type Frame = { id: string, number: number, data: string }
 local sessions: { [Player]: Session } = {}
 local queue: { Frame } = {}
 local waiting = 0
 local posting = false
 
-local function add(session: Session, data: string)
+local function add(session: Session, data: string): boolean -- whether it grew too large and was dropped
 	local parts = session.parts
 	local last = parts[#parts]
 	table.insert(last.list, data)
 	last.bytes += #data + PER_PIECE
-	while parts[2] and parts[2].full and os.clock() - parts[2].full :: number &gt;= window do
+	while parts[2] and parts[2].full and os.clock() - parts[2].full :: number &gt;= session.window do
 		table.remove(parts, 1)
 	end
 	local total = 0
@@ -115,12 +160,15 @@ local function add(session: Session, data: string)
 		warn(string.format("[Rohog] A recording grew past %d MB and was dropped.", MAX_PLAYER // 1000000))
 		session.stopped = true
 		session.parts = {}
+		return true
 	end
+	return false
 end
 
-local function submit(session: Session, why: string)
+-- Gives back whether there is a recording to send.
+local function submit(session: Session, why: string): boolean
 	if session.stopped then
-		return
+		return false
 	end
 	local list = { session.head }
 	for _, part in session.parts do
@@ -132,12 +180,13 @@ local function submit(session: Session, why: string)
 		size += #data
 	end
 	if waiting + size &gt; MAX_WAITING then
-		return -- a recording with a hole in it can't be played, so it's all or nothing
+		return false -- a recording with a hole in it can't be played, so it's all or nothing
 	end
 	waiting += size
 	for number, data in list do
 		table.insert(queue, { id = session.id, number = number, data = data })
 	end
+	return true
 end
 
 -- One request holds many pieces, each marked with its session and its place in it. Rohog skips
@@ -147,6 +196,7 @@ local function post(): boolean
 		return false
 	end
 	posting = true
+	local sending = queue
 	local parts, size, count = {}, 0, 0
 	for _, frame in queue do
 		if count &gt; 0 and size + #frame.data + 16 &gt; MAX_BODY then
@@ -161,7 +211,9 @@ local function post(): boolean
 		local answer = request("POST", "/v1/record", table.concat(parts), "application/octet-stream")
 		fine = answer.Success
 		-- A refusal won't change by asking again. Anything else is tried later.
-		if fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
+		if queue ~= sending then
+			fine = true -- thrown away meanwhile, see switchOff
+		elseif fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
 			for i = 1, count do
 				waiting -= #queue[i].data
 			end
@@ -173,42 +225,48 @@ local function post(): boolean
 	return fine
 end
 
-local function begin(player: Player)
-	if sessions[player] or player.Parent ~= Players then
+local function newId(): string
+	return (string.upper(string.sub(HttpService:GenerateGUID(false), 1, 8))) -- Rohog wants capitals
+end
+
+-- Everyone who isn't recorded. Their device measures a few numbers, and this keeps the last ones until they leave.
+type Counted = { id: string, started: number, device: string, facts: { [string]: any } }
+local counted: { [Player]: Counted } = {}
+
+local getList: () -&gt; () -- see Models and pictures
+local function begin(player: Player, recorded: boolean, device: string)
+	if sessions[player] or counted[player] or player.Parent ~= Players then
 		return
 	end
-	local id = string.upper(string.sub(HttpService:GenerateGUID(false), 1, 8)) -- Rohog wants capitals
-	sessions[player] = {
-		id = id,
-		started = os.clock(),
-		head = HttpService:JSONEncode({
-			session = {
-				id = id,
-				game = game.Name,
-				placeId = game.PlaceId,
-				version = game.PlaceVersion,
-				studio = RunService:IsStudio(),
-				startedAt = os.time(),
-			},
-		}) .. "\n",
-		parts = { { full = os.clock(), list = {}, bytes = 0 } },
-		stopped = false,
-		keyAt = 0,
-	}
-	remote:FireClient(player, "start")
-	-- Roblox says whether this player is new here or spends a lot. Only that word is kept.
-	task.spawn(function()
-		local ok, about = pcall(function()
-			return (AnalyticsService :: any):GetPlayerSegmentsAsync(player)
-		end)
-		if ok and about and about.HasData then
-			local status = tostring(about.UserNewReturningStatus and about.UserNewReturningStatus.Name)
-			local group = if about.ActivePayerStatus and about.ActivePayerStatus.Name == "Top15Percent" then "spender" elseif status == "New" then "new" elseif status == "Returning" then "returning" else nil
-			if group and player.Parent then
-				remote:FireClient(player, "group", group)
-			end
+	local id = newId()
+	if recorded then
+		sessions[player] = {
+			id = id,
+			started = os.clock(),
+			window = told.window,
+			head = HttpService:JSONEncode({
+				session = {
+					id = id,
+					game = game.Name,
+					placeId = game.PlaceId,
+					version = game.PlaceVersion,
+					studio = RunService:IsStudio(),
+					startedAt = os.time(),
+					picked = if newer and told.share &lt; 1 and not RunService:IsStudio() then told.share else nil, -- so Rohog doesn't pick once more
+				},
+			}) .. "\n",
+			parts = { { full = os.clock(), list = {}, bytes = 0 } },
+			stopped = false,
+			keyAt = 0,
+		}
+		remote:FireClient(player, "start", { worldRate = told.worldRate, playerRate = told.playerRate, worldLimit = told.worldLimit, modelGap = told.modelGap, work = told.work, record = told.record })
+		if not listed then
+			task.spawn(getList)
 		end
-	end)
+	else
+		counted[player] = { id = id, started = os.clock(), device = device, facts = {} }
+		remote:FireClient(player, "count")
+	end
 end
 
 ---------------------------------------------------------------------------- Models and pictures
@@ -307,13 +365,29 @@ local function pass(player: Player, key: string)
 end
 
 local function keep(key: string, data: string)
+	if not told.on then
+		return -- switched off while this was being read
+	end
 	known[key] = true
 	askers[key], holder[key], slices[key] = nil, nil, nil
 	table.insert(outbox, { key = key, data = data })
 	outboxBytes += #data
 end
 
+-- What players ask while the list of what Rohog has is on its way waits for it, or models would be sent twice.
+type Ask = { player: Player, list: { any }, order: any }
+local MOST_HELD = 500
+local held: { Ask } = {}
+local startReaders: () -&gt; ()
+
 local function onAsk(player: Player, list: { any }, order: any)
+	if not listed then
+		if #held &lt; MOST_HELD then
+			table.insert(held, { player = player, list = list, order = order })
+		end
+		return
+	end
+	startReaders()
 	-- How near it is to the player. Only for what is really on a list here.
 	local function rankAs(name: string, index: number)
 		local rank = if type(order) == "table" then tonumber(order[index]) or 1000 else 1000
@@ -371,6 +445,32 @@ local function onAsk(player: Player, list: { any }, order: any)
 		end
 	end
 	assign(player)
+end
+
+local getting = false
+local switchOff: () -&gt; ()
+function getList()
+	if getting then
+		return
+	end
+	getting = true
+	local pause = 2
+	while told.on and not listed and not connect(true, true) do
+		task.wait(pause)
+		pause = math.min(pause * 2, 60)
+	end
+	getting = false
+	if not told.on then
+		switchOff()
+		return
+	end
+	local asks = held
+	held = {}
+	for _, one in asks do
+		if sessions[one.player] then
+			onAsk(one.player, one.list, one.order)
+		end
+	end
 end
 
 local function onShape(player: Player, key: any, index: any, count: any, slice: any)
@@ -597,7 +697,7 @@ local function readOne(key: string): boolean
 	return ok and fine
 end
 
-for _ = 1, READERS do
+local function reader()
 	task.spawn(function()
 		while true do
 			if #reading == 0 or outboxBytes &gt; MAX_OUTBOX then
@@ -626,16 +726,102 @@ for _ = 1, READERS do
 	end)
 end
 
---------------------------------------------------------------------------------------- Running
-
-local function pick(player: Player)
-	if ready and not sessions[player] and math.random() &lt; share then
-		begin(player)
+local readersOn = false
+function startReaders() -- a server that records nobody never needs them
+	if not readersOn then
+		readersOn = true
+		for _ = 1, READERS do
+			reader()
+		end
 	end
 end
 
--- Players who say they are ready before Rohog has answered are picked once it has.
-local early: { [Player]: boolean } = {}
+------------------------------------------------------------------------------------- Counting
+
+-- Players who weren't recorded, and how long those stayed who left before Rohog had started on their device: no name, no ID.
+-- Both are small lists that go to Rohog every few minutes (countEvery), and when the server closes.
+local MOST_AT_ONCE = 1000
+local MOST_COUNTED = 5000 -- kept while Rohog can't be reached
+local gone: { any } = {}
+local tooSoon: { number } = {}
+local soonId: string? = nil -- the name of the list on its way. Sent again it has the same one, so it can't count twice.
+local soonCount = 0
+local joined: { [Player]: number } = {}
+local closing = false
+
+local function tell(path: string, what: any): (boolean, boolean) -- whether that is done, and whether Rohog could be reached
+	local answer = request("POST", path, HttpService:JSONEncode(what), "application/json")
+	local refused = answer.StatusCode == 400 or answer.StatusCode == 404 or answer.StatusCode == 413
+	return answer.Success or refused, answer.Success
+end
+local telling = false
+local function sendCounts(): boolean
+	if telling then
+		return false
+	end
+	telling = true
+	local fine = true
+	while fine and told.on and #gone &gt; 0 do
+		local list = gone
+		local count = math.min(#list, MOST_AT_ONCE)
+		fine = tell("/v1/sessions", table.move(list, 1, count, 1, {}))
+		if fine and list == gone then
+			gone = table.move(gone, count + 1, #gone, 1, {})
+		end
+	end
+	while fine and told.on and #tooSoon &gt; 0 do
+		local list = tooSoon
+		if not soonId then
+			soonId, soonCount = newId(), math.min(#list, MOST_AT_ONCE)
+		end
+		fine = tell("/v1/early", { id = soonId, seconds = table.move(list, 1, soonCount, 1, {}) })
+		if fine and list == tooSoon then
+			tooSoon = table.move(tooSoon, soonCount + 1, #tooSoon, 1, {})
+			soonId = nil
+		end
+	end
+	telling = false
+	return fine
+end
+
+-- What a device says about itself is only used if it makes sense.
+local function facts(player: Player, sent: any, device: any)
+	local one = counted[player]
+	if not one or type(sent) ~= "table" then
+		return
+	end
+	for _, name in { "avgFps", "lowFps", "memoryMb", "errors" } do
+		local value = sent[name]
+		if type(value) == "number" and value &gt;= 0 and value &lt; 1e6 then
+			one.facts[name] = value
+		end
+	end
+	if device == "touch" or device == "desktop" then
+		one.device = device
+	end
+end
+
+--------------------------------------------------------------------------------------- Running
+
+-- Players who say they are ready before Rohog has answered are picked once it has. The value is their kind of device.
+local early: { [Player]: string } = {}
+
+local function pick(player: Player)
+	if not ready or not told.on or sessions[player] or counted[player] then
+		return
+	end
+	local recorded = math.random() &lt; told.share or newer and RunService:IsStudio()
+	if recorded or newer then
+		begin(player, recorded, early[player] or "desktop")
+	end
+end
+
+Players.PlayerAdded:Connect(function(player: Player)
+	if told.on or not ready then
+		joined[player] = os.clock()
+	end
+end)
+
 remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown, b: unknown, c: unknown, d: unknown)
 	if player.Parent ~= Players then
 		return -- the last words of someone who has already left
@@ -651,9 +837,13 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 	if what == "ready" then
 		if early[player] == nil then
-			early[player] = true
+			early[player] = if a == "touch" then "touch" else "desktop"
+			joined[player] = nil
 			pick(player)
 		end
+		return
+	elseif what == "facts" then
+		facts(player, a, b)
 		return
 	end
 	local session = sessions[player]
@@ -662,7 +852,9 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 	if what == "log" and type(a) == "buffer" then
 		if buffer.len(a) &lt;= MAX_MESSAGE then
-			add(session, buffer.tostring(a))
+			if add(session, buffer.tostring(a)) then
+				remote:FireClient(player, "stop") -- no use in going on
+			end
 		end
 	elseif what == "key" then
 		if session.parts[#session.parts].full and os.clock() - session.keyAt &gt;= KEY_GAP then
@@ -678,8 +870,18 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 	end
 end)
 
-local function finish(player: Player, why: string)
+local function finish(player: Player, why: string, byThemselves: boolean?)
+	local device = early[player] or "desktop"
 	early[player] = nil
+	local since, one = joined[player], counted[player]
+	joined[player], counted[player] = nil, nil
+	-- Only someone who left by themselves: not when they were kicked, and not when the server closes.
+	if since and byThemselves and not closing and ready and newer and told.on and not RunService:IsStudio() and #tooSoon &lt; MOST_COUNTED then
+		table.insert(tooSoon, math.round((os.clock() - since) * 10) / 10)
+	end
+	if one and #gone &lt; MOST_COUNTED then
+		table.insert(gone, { id = one.id, leftAt = math.round((os.clock() - one.started) * 10) / 10, why = why, device = one.device, studio = RunService:IsStudio(), facts = one.facts })
+	end
 	for key, who in holder do
 		if who == player then
 			holder[key], slices[key] = nil, nil
@@ -700,7 +902,10 @@ local function finish(player: Player, why: string)
 	local session = sessions[player]
 	if session then
 		sessions[player] = nil
-		submit(session, why)
+		-- One whose recording was dropped still played, so it counts like the others.
+		if not submit(session, why) and newer and #gone &lt; MOST_COUNTED then
+			table.insert(gone, { id = session.id, leftAt = math.round((os.clock() - session.started) * 10) / 10, why = why, device = device, studio = RunService:IsStudio() })
+		end
 	end
 	for other in sessions do
 		assign(other)
@@ -708,7 +913,7 @@ local function finish(player: Player, why: string)
 end
 
 Players.PlayerRemoving:Connect(function(player: Player, reason: Enum.PlayerExitReason?)
-	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left")
+	finish(player, if reason == Enum.PlayerExitReason.CreatorKick then "kicked" else "left", reason == nil or reason == Enum.PlayerExitReason.Unknown)
 end)
 
 -- Models and pictures go together, as many as fit in one request: the length of the key, the key, the length of
@@ -736,6 +941,7 @@ end
 local mailing = false
 local function mail(): boolean
 	mailing = true
+	local sending = outbox
 	local count, size, parts = 0, 0, {}
 	for _, item in outbox do
 		if count &gt; 0 and (not together or size + #item.data + 32 &gt; MAX_BODY) then
@@ -749,7 +955,9 @@ local function mail(): boolean
 		then request("POST", "/v1/shapes", table.concat(parts), "application/octet-stream")
 		else single(outbox[1])
 	mailing = false
-	if together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
+	if outbox ~= sending then
+		return true -- thrown away meanwhile, see switchOff
+	elseif together and (answer.StatusCode == 404 or answer.StatusCode == 405) then
 		together = false
 		return true -- one by one from now on
 	end
@@ -772,12 +980,45 @@ local function mail(): boolean
 	return true
 end
 
+-- Rohog was switched off for this game. Recordings under way are thrown away, the devices stop, and nothing is sent any more. Only
+-- the settings are still asked for, and when it's on again the next player who joins is the first one.
+function switchOff()
+	for player, session in sessions do
+		session.stopped, session.parts = true, {}
+		remote:FireClient(player, "stop")
+	end
+	for player in counted do
+		remote:FireClient(player, "stop")
+	end
+	sessions, counted, joined = {}, {}, {}
+	queue, waiting, gone, tooSoon, soonId = {}, 0, {}, {}, nil
+	for _, item in outbox do
+		known[item.key], queuedRead[item.key] = nil, nil
+	end
+	for _, key in reading do
+		queuedRead[key] = nil
+	end
+	outbox, outboxBytes, reading = {}, 0, {}
+	held = {}
+	askers, holder, slices, after, drawnBy, ranks = {}, {}, {}, {}, {}, {}
+end
+
 -- Roblox gives a closing server 30 seconds.
 game:BindToClose(function()
-	for player in table.clone(sessions) do
-		finish(player, if RunService:IsStudio() then "left" else "shutdown")
+	closing = true
+	for _, list in { sessions, counted } :: { any } do
+		for player in table.clone(list) do
+			finish(player, if RunService:IsStudio() then "left" else "shutdown")
+		end
 	end
 	local limit = os.clock() + 25
+	local counting = true
+	task.spawn(function()
+		while not sendCounts() and os.clock() &lt; limit do
+			task.wait(0.5)
+		end
+		counting = false
+	end)
 	while (#queue &gt; 0 or posting) and os.clock() &lt; limit do
 		if not post() then
 			task.wait(0.5)
@@ -791,19 +1032,43 @@ game:BindToClose(function()
 			task.wait(0.5)
 		end
 	end
+	while counting and os.clock() &lt; limit do
+		task.wait(0.1)
+	end
 end)
 
-ready = connect()
+ready = connect(false, RUSH) -- in Studio everyone is recorded, so the list is needed anyway
 while not ready do
 	if RunService:IsStudio() then
 		return
 	end
 	task.wait(120)
-	ready = connect()
+	ready = connect(false, RUSH)
 end
 print("[Rohog] Connected to " .. ADDRESS)
 for player in table.clone(early) do
 	pick(player)
+end
+if not told.on then
+	switchOff() -- whoever is here already isn't counted later
+end
+
+if newer then
+	task.spawn(function()
+		while true do
+			task.wait(told.every * (0.9 + math.random() * 0.2)) -- so servers that started together don't keep asking together
+			local was = told.on
+			if connect(true) and was and not told.on then
+				switchOff()
+			end
+		end
+	end)
+	task.spawn(function()
+		while true do
+			task.wait(told.countEvery * (0.9 + math.random() * 0.2))
+			sendCounts()
+		end
+	end)
 end
 
 task.spawn(function()
@@ -856,9 +1121,11 @@ local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 
-for _, name in { "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
+for _, name in { "Start", "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
 	script:WaitForChild(name)
 end
+local Start = require(script.Start)
+Start.begin() -- the lines below only run for a player who is recorded
 local Common = require(script.Common)
 local ask, hub, remote, gameEvent, player, playerGui, RECORD_WORLD = Common.ask, Common.hub, Common.remote, Common.gameEvent, Common.player, Common.playerGui, Common.RECORD_WORLD
 local RECORD_LIGHTING, RECORD_EFFECTS, RECORD_UI, RECORD_INPUT, RECORD_PLAYERS, WORLD_EVERY, BODY_EVERY = Common.RECORD_LIGHTING, Common.RECORD_EFFECTS, Common.RECORD_UI, Common.RECORD_INPUT, Common.RECORD_PLAYERS, Common.WORLD_EVERY, Common.BODY_EVERY
@@ -943,8 +1210,8 @@ end
 -- Turning a batch into text and packing it takes a while when a lot happened, so that work is spread over frames.
 local sending = false
 local function send()
-	local PIECE = 120 -- parts of the world in one line
-	local HANDFUL = 60000 -- letters packed at once
+	local PIECE = 40 -- parts of the world in one line
+	local HANDFUL = 40000 -- letters packed at once
 	if sending then
 		return -- what is new waits in the next batch
 	end
@@ -957,7 +1224,7 @@ local function send()
 	local function rest() -- waits for the next frame once this one has had a millisecond of it
 		if os.clock() - began &gt; 0.001 then
 			spent("send", os.clock() - began)
-			task.wait()
+			Common.breather()
 			began = os.clock()
 		end
 	end
@@ -1032,18 +1299,18 @@ local function addPart(object: Instance)
 	end
 end
 
+local START_SLICE = 0.002 -- seconds a frame for the first look at everything in the game
 local function queueWorld()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
 	local list = {}
 	-- One by one down the tree. A list of everything in the game would take many MB at the moment a phone has the least to spare.
-	local stack, index = workspace:GetChildren(), 0
+	local stack, began = workspace:GetChildren(), os.clock()
 	while #stack &gt; 0 do
 		local object = table.remove(stack) :: Instance
 		if not object.Parent then
 			continue -- gone since
 		end
-		index += 1
 		for _, child in object:GetChildren() do
 			table.insert(stack, child)
 		end
@@ -1060,13 +1327,16 @@ local function queueWorld()
 		elseif RECORD_EFFECTS then
 			addEffect(object)
 		end
-		if index % 4000 == 0 then
-			task.wait()
+		if os.clock() - began &gt; START_SLICE then
+			spent("start", os.clock() - began)
+			Common.breather()
+			began = os.clock()
 		end
 	end
 	table.sort(list, function(a, b)
 		return a.score &gt; b.score
 	end)
+	spent("start", os.clock() - began)
 	for index = 1, math.min(#list, WORLD_LIMIT) do
 		table.insert(waiting, list[index].part)
 	end
@@ -1083,17 +1353,9 @@ end
 local camera = workspace.CurrentCamera
 local viewport = if camera then camera.ViewportSize else Vector2.new(1280, 720)
 local view = Screen.wholeScreen(viewport)
--- A tablet can have a keyboard, and a laptop a touch screen. Roblox says which of them the player is meant to use.
-local touch = UserInputService.TouchEnabled
-if touch and UserInputService.KeyboardEnabled then
-	local ok, preferred = pcall(function()
-		return (UserInputService :: any).PreferredInput
-	end)
-	touch = if ok then preferred == Enum.PreferredInput.Touch else not UserInputService.MouseEnabled
-end
 local start: any = {
 	screen = { math.round(view.X), math.round(view.Y) },
-	device = if touch then "touch" else "desktop",
+	device = Start.device(),
 	clock = r2(Lighting.ClockTime),
 	every = r3(WORLD_EVERY), -- seconds between two places of something that moves
 	body = r3(BODY_EVERY), -- the same for players' bodies
@@ -1112,9 +1374,18 @@ local function changeView(object: Instance)
 	end
 end
 if RECORD_UI then
-	for _, object in playerGui:GetDescendants() do
-		watchUi(object)
-	end
+	task.defer(function() -- once what is below listens, so nothing is missed in between
+		local before = os.clock()
+		for _, object in playerGui:GetDescendants() do
+			watchUi(object)
+			if os.clock() - before &gt; 0.002 then
+				spent("startUi", os.clock() - before)
+				Common.breather()
+				before = os.clock()
+			end
+		end
+		spent("startUi", os.clock() - before)
+	end)
 end
 playerGui.DescendantAdded:Connect(function(object)
 	watchUi(object)
@@ -1338,6 +1609,7 @@ end
 
 local frames, second, sample, cameraAt, worldAt, bodyAt, menuSent = 0, os.clock(), 0, 0, 0, 0, 0
 local workedBefore, longest: any = 0, nil
+local usual = 1 / 60 -- how long a frame takes these seconds
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
 -- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
 RunService.PreAnimation:Connect(function()
@@ -1345,6 +1617,10 @@ RunService.PreAnimation:Connect(function()
 	local dt = os.clock() - hub.frameAt
 	hub.frameAt = os.clock()
 	frames += 1
+	hub.rough = dt &gt; usual * 1.4 + 0.002
+	usual += (math.min(dt, 0.1) - usual) * 0.05
+	hub.slow = usual &gt; 1 / 55 and not Common.RUSH
+	hub.workedAt, hub.allow = hub.worked, if Common.RUSH then 0.006 elseif hub.rough then hub.work * 0.4 else hub.work
 	if Common.RUSH then
 		hub.slice = if dt &lt; 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
 	end
@@ -1354,6 +1630,17 @@ RunService.PreAnimation:Connect(function()
 		log(froze)
 		if dt &gt; 0.5 and froze.t &gt; 10 and not (longest and longest.ms &gt; froze.ms) then
 			longest = { at = r1(froze.t), ms = froze.ms, own = froze.own, opening = hub.opening }
+		end
+	end
+	if hub.timing then -- the recorder's work in one frame, all jobs together
+		local ms = (hub.worked - workedBefore) * 1000
+		spent("frame", ms / 1000)
+		hub.worked -= ms / 1000
+		hub.cost -= ms / 1000
+		for _, most in { 2, 4, 8 } do
+			if ms &gt; most then
+				spent("over" .. most, 0)
+			end
 		end
 	end
 	workedBefore = hub.worked
@@ -1436,7 +1723,105 @@ RunService.PreAnimation:Connect(function()
 		task.spawn(send)
 	end
 end)
-</ProtectedString><token name="RunContext">2</token></Properties><Item class="ModuleScript" referent="RCommon"><Properties><string name="Name">Common</string><ProtectedString name="Source">--!strict
+</ProtectedString><token name="RunContext">2</token></Properties><Item class="ModuleScript" referent="RStart"><Properties><string name="Name">Start</string><ProtectedString name="Source">--!strict
+-- The first thing that runs on a player's device. It tells the game's server that Rohog is here, and hears whether this player is
+-- recorded. Someone who isn't only has a few numbers measured here, and none of the other modules is ever loaded.
+local RunService = game:GetService("RunService")
+local ScriptContext = game:GetService("ScriptContext")
+local Stats = game:GetService("Stats")
+local UserInputService = game:GetService("UserInputService")
+
+local root = script.Parent.Parent
+local remote = root:WaitForChild("Send") :: RemoteEvent
+
+local TELL_EVERY = 10 -- seconds between two times these numbers go to the game's server
+local SETTLED = 5 -- seconds that don't count, because joining always stutters
+
+-- Numbers about the whole session, while a recording only covers its end.
+local facts = { avgFps = 60, lowFps = 1000, memoryMb = 0, errors = 0, recorderErrors = 0 }
+
+-- A tablet can have a keyboard, and a laptop a touch screen. Roblox says which of them the player is meant to use.
+local function device(): string
+	local touch = UserInputService.TouchEnabled
+	if touch and UserInputService.KeyboardEnabled then
+		local ok, preferred = pcall(function()
+			return (UserInputService :: any).PreferredInput
+		end)
+		touch = if ok then preferred == Enum.PreferredInput.Touch else not UserInputService.MouseEnabled
+	end
+	return if touch then "touch" else "desktop"
+end
+
+-- What the game's server was told by Rohog, for someone who is recorded.
+local told: any = {}
+
+local function count()
+	local ownPath = root:GetFullName() .. "."
+	local frames, seconds, since, second = 0, 0, os.clock(), 0
+	local began = since
+	ScriptContext.Error:Connect(function(message: string, trace: string, source: Instance?)
+		if string.sub(trace, 1, #ownPath) ~= ownPath and string.sub(message, 1, #ownPath) ~= ownPath and not (source and source:IsDescendantOf(root)) then
+			facts.errors += 1
+		end
+	end)
+	RunService.PreAnimation:Connect(function()
+		second += 1
+	end)
+	local toldAt = began
+	while true do
+		task.wait(1)
+		local clock = os.clock()
+		if clock - began &gt; SETTLED then
+			frames += second
+			seconds += clock - since
+			facts.avgFps = math.floor(frames / seconds * 10 + 0.5) / 10
+			facts.lowFps = math.min(facts.lowFps, math.round(second / (clock - since)))
+			facts.memoryMb = math.max(facts.memoryMb, math.round(Stats:GetTotalMemoryUsageMb()))
+			if toldAt == began or clock - toldAt &gt;= TELL_EVERY then
+				toldAt = clock
+				remote:FireServer("facts", facts, device())
+			end
+		end
+		second, since = 0, clock
+	end
+end
+
+-- Waits for the game's server, which waits for Rohog. Gives back true for someone who is recorded, and never returns for the others.
+local function begin(): boolean
+	local waiting: thread? = coroutine.running()
+	local answer = ""
+	remote.OnClientEvent:Connect(function(what: string, a: any)
+		if what == "start" or what == "count" then
+			told = if type(a) == "table" then a else {}
+			answer = what
+			local thread = waiting
+			if thread then
+				waiting = nil
+				task.spawn(thread)
+			end
+		elseif what == "stop" then
+			-- Rohog was switched off for this game. With its script gone, nothing of it runs on this device any more.
+			script.Parent:Destroy()
+		end
+	end)
+	remote:FireServer("ready", device())
+	if answer == "" then
+		coroutine.yield()
+	end
+	waiting = nil
+	if answer ~= "start" then
+		count()
+	end
+	return true
+end
+
+return {
+	begin = begin, facts = facts, device = device,
+	told = function(): any
+		return told
+	end,
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RCommon"><Properties><string name="Name">Common</string><ProtectedString name="Source">--!strict
 -- What every part of the recorder uses: the settings, the clock, the batch that is being filled, and how names are kept out.
 local Players = game:GetService("Players")
 local EncodingService = game:GetService("EncodingService")
@@ -1447,25 +1832,37 @@ local gameEvent = root:WaitForChild("GameEvent") :: BindableEvent
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
+local Start = require(script.Parent.Start)
+local told = Start.told()
+local facts = Start.facts
+
 -- What to record. Each can be changed without touching this file, by an attribute with the same name on the
--- Rohog folder.
+-- Rohog folder. Rohog can also switch a part off or make it lighter for a while, but never turns on what the game's maker turned off.
 local function setting(name: string, usual: any): any
 	local value = root:GetAttribute(name)
 	return if value == nil then usual else value
 end
-local RECORD_WORLD = setting("RecordWorld", true) -- parts, models, ground
-local RECORD_LIGHTING = setting("RecordLighting", true) -- sun, sky, fog, effects and lamps
-local RECORD_EFFECTS = setting("RecordEffects", true) -- beams, trails, outlines and particles
-local RECORD_SIGNS = setting("RecordSigns", true) -- screens fixed to parts
-local RECORD_UI = setting("RecordUi", true) -- the player's screen, and labels that float over things
-local RECORD_INPUT = setting("RecordInput", true) -- taps, keys and cursor
-local RECORD_ERRORS = setting("RecordErrors", true) -- what went wrong in the game's own scripts on this device
-local RECORD_PLAYERS = setting("RecordPlayers", true) -- players, characters and anything with bones
-local WORLD_EVERY = 1 / setting("WorldRate", 3) -- seconds between looks at what moves
-local BODY_EVERY = 1 / setting("PlayerRate", 10) -- the same for how players' bodies move
+local parts = if type(told.record) == "table" then told.record else {}
+local function wanted(name: string, part: string): boolean
+	return setting(name, true) and parts[part] ~= false
+end
+local function atMost(name: string, key: string, usual: number): number
+	local own, most = setting(name, usual), tonumber(told[key]) or usual
+	return if most &lt; usual then math.min(own, most) else own
+end
+local RECORD_WORLD = wanted("RecordWorld", "world") -- parts, models, ground
+local RECORD_LIGHTING = wanted("RecordLighting", "lighting") -- sun, sky, fog, effects and lamps
+local RECORD_EFFECTS = wanted("RecordEffects", "effects") -- beams, trails, outlines and particles
+local RECORD_SIGNS = wanted("RecordSigns", "signs") -- screens fixed to parts
+local RECORD_UI = wanted("RecordUi", "ui") -- the player's screen, and labels that float over things
+local RECORD_INPUT = wanted("RecordInput", "input") -- taps, keys and cursor
+local RECORD_ERRORS = wanted("RecordErrors", "errors") -- what went wrong in the game's own scripts on this device
+local RECORD_PLAYERS = wanted("RecordPlayers", "players") -- players, characters and anything with bones
+local WORLD_EVERY = 1 / atMost("WorldRate", "worldRate", 3) -- seconds between looks at what moves
+local BODY_EVERY = 1 / atMost("PlayerRate", "playerRate", 10) -- the same for how players' bodies move
 
 local SAMPLE = 0.1 -- seconds between UI and cursor samples
-local WORLD_LIMIT = setting("WorldLimit", 12000) -- most parts to save
+local WORLD_LIMIT = atMost("WorldLimit", "worldLimit", 12000) -- most parts to save
 local MOVING_LIMIT = 100 -- most parts whose movement is noted in one frame
 local MESH_POINTS = 40000 -- largest code-built mesh to copy
 local SLICE = 24000 -- bytes per message when a shape is sent
@@ -1486,25 +1883,6 @@ local SAVE_TIME = 0.0015 -- seconds per frame spent saving new parts
 
 local KEY_EVERY = 60 -- seconds between full pictures. The game server keeps the last one that covers a whole replay.
 
--- Numbers about the whole session, while everything else only covers its end.
-local facts = { avgFps = 60, lowFps = 1000, memoryMb = 0, errors = 0, recorderErrors = 0, group = "unknown" }
-
--- The server picks who is recorded, and picks nobody while Rohog can't be reached.
-do
-	local picked = false
-	remote.OnClientEvent:Connect(function(what: string, group: any)
-		if what == "start" then
-			picked = true
-		elseif what == "group" then
-			facts.group = group -- new, returning or spender
-		end
-	end)
-	remote:FireServer("ready")
-	while not picked do
-		task.wait(0.05)
-	end
-end
-
 local started = os.clock()
 
 type Batch = { ui: { any }, world: { any }, skins: { any }, uses: { any }, log: { any }, stats: { any }, camera: { any }, facts: any? }
@@ -1517,6 +1895,11 @@ end
 local hub = {
 	slice = 0.0015, -- seconds a frame for reading models
 	batch = newBatch(), wanted = {} :: { string }, wantedRanks = {} :: { number }, rank = 1, frameAt = os.clock(), cost = 0, worked = 0, opening = 0, sentBytes = 0,
+	workedAt = 0, allow = 0.0025, rough = false, -- see room
+	slow = false, -- the device can't keep up with the game at the moment, as most phones right after joining
+	modelGap = math.clamp(tonumber(told.modelGap) or 1, 1, 30), -- frames from one opened model to the next while the device is slow
+	work = math.clamp(tonumber(told.work) or 2.5, 0.5, 2.5) / 1000, -- seconds a frame for work that can wait. Both are set by Rohog
+	menuOpen = false, -- Roblox's own menu, where players leave
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -&gt; any)?, lit = nil :: any,
 	timing = if root:GetAttribute("Timing") then {} else nil :: { [string]: { number } }?, -- see spent
@@ -1976,6 +2359,21 @@ local function spent(name: string, took: number)
 	end
 end
 
+-- Work that can wait shares one allowance a frame, so that jobs which are each short don't pile up in the same frame, as they
+-- would right after joining. When the game itself just had a long frame (hub.rough) there is less. Everyone always gets a little.
+local function room(most: number): number
+	return math.clamp(hub.allow - (hub.worked - hub.workedAt), 0.0002, most)
+end
+-- The next frame with room for more, a few frames from now at the latest.
+local function breather()
+	for _ = 1, if RUSH then 1 else 6 do
+		task.wait()
+		if not hub.rough and hub.worked - hub.workedAt &lt; hub.allow then
+			return
+		end
+	end
+end
+
 -- What goes wrong in the game's own scripts on this device: when, in which script, on which line, and what it said.
 -- The same line failing again within one batch (about a second) only raises count, so a script that fails every frame
 -- stays one short row a second and the replay still shows how long it went on. facts.errors counts every one.
@@ -2075,7 +2473,7 @@ return {
 	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,
 	want = want, pictureId = pictureId, newBatch = newBatch, log = log, trouble = trouble, newId = newId,
 	clean = clean, hideNames = hideNames, holdsName = holdsName, rows = rows, noticePerson = noticePerson, kinds = kinds, kindOf = kindOf, hidePeople = hidePeople,
-	place = place, pack = pack, spent = spent,
+	place = place, pack = pack, spent = spent, room = room, breather = breather,
 }
 </ProtectedString></Properties></Item><Item class="ModuleScript" referent="RShapes"><Properties><string name="Name">Shapes</string><ProtectedString name="Source">--!strict
 -- The shapes of models. Each is read or measured once per game, and only sent when the server asks for it.
@@ -2087,7 +2485,7 @@ local Common = require(script.Parent.Common)
 local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
 local r3, hex, want, trouble, newId, clean, place = Common.r3, Common.hex, Common.want, Common.trouble, Common.newId, Common.clean, Common.place
 local RUSH = Common.RUSH
-local pack, askNow = Common.pack, Common.ask -- wantScan has an ask of its own
+local pack, spent, askNow = Common.pack, Common.spent, Common.ask -- wantScan has an ask of its own
 
 -- Shapes go by a key made from their content, so every session and every player agrees on it.
 -- The server keeps a list of the keys it has, and asks a player only for the ones that are new.
@@ -2116,7 +2514,7 @@ end
 -- Models a game builds in code have no asset ID, so their shape is read once and saved.
 -- Copies share the same content, which is how they are told apart.
 local built: { [string]: { { content: any, id: string, kept: boolean?, idle: boolean? } } } = {} -- kept: also shown in the UI
-local readQueue: { { id: string, content: any, rank: number } } = {}
+local readQueue: { { id: string, content: any, rank: number, part: BasePart?, score: number? } } = {}
 local function builtMesh(part: any): string
 	local ok, size = pcall(function()
 		return tostring(part.MeshSize)
@@ -2131,7 +2529,7 @@ local function builtMesh(part: any): string
 	end
 	local id = "m" .. newId()
 	table.insert(built[shelf], { content = part.MeshContent, id = id, kept = not part:IsDescendantOf(workspace) })
-	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank })
+	table.insert(readQueue, { id = id, content = part.MeshContent, rank = hub.rank, part = part })
 	return id
 end
 
@@ -2391,42 +2789,98 @@ local function work(job: () -&gt; ())
 	end
 end
 
--- Names each new model, one a frame. In a rush, as many as fit in a few milliseconds.
+-- Names each new model, the largest on screen first. To tell models apart they have to be opened, and the time Roblox takes for
+-- that comes on top of ours and can't be measured here: about 0.3 ms on a fast computer, several times that on a phone. So one a
+-- frame. While the device can't keep up, Rohog can ask for a larger gap (modelGap). That is easier on a phone, but somebody who
+-- leaves early then has grey boxes in the replay. What stands out on screen never waits longer than every other frame.
+-- In a rush, as many as fit in a few milliseconds. In Roblox's menu nobody plays and the player may be about to leave, so there
+-- MENU_AT_ONCE are opened at the same time.
+local STANDS_OUT = -1 -- a score: in front of the camera, and a quarter as large as it is far away
+local MENU_AT_ONCE = 6
+local lastScore = 0
+-- The camera moves on while they wait, such as in an intro, so their order is worked out again twice a second: how large each one
+-- is from here, and what is in front of the camera first.
+local sortedAt = 0
+local function sortQueue()
+	local camera = workspace.CurrentCamera
+	if not camera or os.clock() - sortedAt &lt; 0.5 then
+		return
+	end
+	sortedAt = os.clock()
+	local eye, look = camera.CFrame.Position, camera.CFrame.LookVector
+	for _, one in readQueue do
+		local part = one.part
+		if part and part:IsDescendantOf(workspace) then
+			local away, size = part.Position - eye, part.Size.Magnitude
+			one.score = if one.rank &lt;= 1 then -math.huge else -size / (away.Magnitude + 5) * (if away:Dot(look) &gt; -size then 4 else 1)
+		else
+			one.score = nil
+		end
+	end
+	spent("sort", os.clock() - sortedAt)
+end
+local function nameOne(): boolean
+	sortQueue()
+	local first, best = 1, math.huge
+	for index, one in readQueue do
+		local score = one.score or (if one.rank &lt;= 1 then -math.huge else -1 / one.rank) -- the player's own things and the UI come first
+		if score &lt; best then
+			first, best = index, score
+		end
+	end
+	lastScore = best
+	local read = table.remove(readQueue, first)
+	if not read then
+		return false
+	end
+	local ok, problem = pcall(function()
+		local mesh = openMesh(read.content)
+		local before = os.clock()
+		local fine, key = pcall(meshKey, mesh)
+		spent("names", os.clock() - before)
+		closeMesh(mesh, read.content)
+		if not fine then
+			error(key, 0)
+		end
+		shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
+		use(read.id, key)
+		want(key, read.rank)
+		if read.rank &lt; 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
+			askNow()
+		end
+	end)
+	if not ok then
+		if spare[read.id] then
+			spare[read.id]()
+		end
+		trouble("model", problem)
+	end
+	spare[read.id] = nil
+	return true
+end
 work(function()
 	local began = os.clock()
 	while true do
-		local first = 1
-		for index, one in readQueue do
-			if one.rank &lt; readQueue[first].rank then
-				first = index
+		if hub.menuOpen and not RUSH then
+			for _ = 2, math.min(MENU_AT_ONCE, #readQueue) do
+				task.spawn(nameOne)
 			end
 		end
-		local read = table.remove(readQueue, first)
-		if read then
-			local ok, problem = pcall(function()
-				local mesh = openMesh(read.content)
-				local fine, key = pcall(meshKey, mesh)
-				closeMesh(mesh, read.content)
-				if not fine then
-					error(key, 0)
-				end
-				shapes[key] = { content = read.content, part = nil, rank = read.rank, id = read.id }
-				use(read.id, key)
-				want(key, read.rank)
-				if read.rank &lt; 6 or RUSH and #readQueue % 20 == 0 then -- fills much of the view, so it doesn't wait for the next batch: the player may leave
-					askNow()
-				end
-			end)
-			if not ok then
-				if spare[read.id] then
-					spare[read.id]()
-				end
-				trouble("model", problem)
-			end
-			spare[read.id] = nil
-		end
+		local read = nameOne()
 		if not RUSH or not read or os.clock() - began &gt; hub.slice then
-			task.wait(if read then 0 else 0.1)
+			if not read then
+				task.wait(0.1)
+			elseif hub.menuOpen then
+				task.wait()
+			else
+				Common.breather()
+				for _ = 2, if not hub.slow then 1 elseif lastScore &lt; STANDS_OUT then math.min(2, hub.modelGap) else hub.modelGap do
+					task.wait()
+					if hub.menuOpen or not hub.slow then
+						break
+					end
+				end
+			end
 			began = os.clock()
 		end
 	end
@@ -3174,7 +3628,14 @@ do
 		end
 		since = now()
 		table.clear(uiScales)
+		local began = os.clock()
 		for object in uiDirty do
+			-- Right after joining everything is new at once, so the rest of that waits for the next look. What was read before never
+			-- waits: a window that moves has to stay in one piece.
+			if not uiSent[object] and os.clock() - began &gt; 0.0015 then
+				continue
+			end
+			uiDirty[object] = nil
 			table.insert(queue, object)
 			note(object)
 			local parent = uiParent(object)
@@ -3185,14 +3646,13 @@ do
 				scaleOf(object)
 			end
 		end
-		table.clear(uiDirty)
 	end
 	function readUi()
-		local started = os.clock()
+		local started, most = os.clock(), Common.room(UI_BUDGET)
 		while at &lt; #queue do
 			at += 1
 			sendUi(queue[at], since)
-			if at % 5 == 0 and os.clock() - started &gt; UI_BUDGET then
+			if os.clock() - started &gt; most then
 				return
 			end
 		end
@@ -3223,6 +3683,7 @@ function menu.line(t: number): any
 end
 function menu.turn(open: boolean)
 	menu.open = open
+	hub.menuOpen = open
 	menu.tap = mouseSpot()
 	log(menu.line(now()))
 end
@@ -4254,7 +4715,8 @@ local function scanWorld()
 			end
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.loose, #told.loose) do
+	local share = if hub.slow then 2 else 1 -- these rounds find what nothing told us about, so they can take twice as long
+	for _ = 1, math.min(PER_FRAME.loose // share, #told.loose) do
 		told.at = if told.at &gt; #told.loose then 1 else told.at
 		local part = told.loose[told.at]
 		local tracked = world[part]
@@ -4269,7 +4731,7 @@ local function scanWorld()
 			end
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.places, #order) do
+	for _ = 1, math.min(PER_FRAME.places // share, #order) do
 		if told.sweep &gt; #order then
 			told.sweep = 1
 		end
@@ -4289,9 +4751,10 @@ local function scanWorld()
 	if away then
 		log({ t = exactly(), ["do"] = "world.move", to = away })
 	end
+	local most = Common.room(SAVE_TIME)
 	for _ = 1, 40 do
 		local part = waiting[told.waiting]
-		if not part or os.clock() - began &gt; SAVE_TIME then
+		if not part or os.clock() - began &gt; most then
 			break
 		end
 		waiting[told.waiting] = false :: any -- not nil: with holes at its start, Lua no longer knows where a list ends
@@ -4302,7 +4765,7 @@ local function scanWorld()
 		table.clear(waiting)
 		told.waiting = 1
 	end
-	for _ = 1, math.min(PER_FRAME.unseen, #unseen) do
+	for _ = 1, math.min(PER_FRAME.unseen // share, #unseen) do
 		if told.unseen &gt; #unseen then
 			told.unseen = 1
 		end
@@ -4314,14 +4777,14 @@ local function scanWorld()
 			if shows then
 				savePart(part)
 			end
-			if #unseen == 0 or os.clock() - began &gt; SAVE_TIME then
+			if #unseen == 0 or os.clock() - began &gt; most then
 				break
 			end
 		else
 			told.unseen += 1
 		end
 	end
-	for _ = 1, math.min(PER_FRAME.looks, #order) do
+	for _ = 1, math.min(PER_FRAME.looks // share, #order) do
 		if cursor &gt; #order then
 			cursor = 1
 		end

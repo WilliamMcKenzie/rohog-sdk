@@ -629,7 +629,14 @@ do
 		end
 		since = now()
 		table.clear(uiScales)
+		local began = os.clock()
 		for object in uiDirty do
+			-- Right after joining everything is new at once, so the rest of that waits for the next look. What was read before never
+			-- waits: a window that moves has to stay in one piece.
+			if not uiSent[object] and os.clock() - began > 0.0015 then
+				continue
+			end
+			uiDirty[object] = nil
 			table.insert(queue, object)
 			note(object)
 			local parent = uiParent(object)
@@ -640,14 +647,13 @@ do
 				scaleOf(object)
 			end
 		end
-		table.clear(uiDirty)
 	end
 	function readUi()
-		local started = os.clock()
+		local started, most = os.clock(), Common.room(UI_BUDGET)
 		while at < #queue do
 			at += 1
 			sendUi(queue[at], since)
-			if at % 5 == 0 and os.clock() - started > UI_BUDGET then
+			if os.clock() - started > most then
 				return
 			end
 		end
@@ -678,6 +684,7 @@ function menu.line(t: number): any
 end
 function menu.turn(open: boolean)
 	menu.open = open
+	hub.menuOpen = open
 	menu.tap = mouseSpot()
 	log(menu.line(now()))
 end

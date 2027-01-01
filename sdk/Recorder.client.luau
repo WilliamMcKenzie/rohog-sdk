@@ -10,9 +10,11 @@ local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
 local Stats = game:GetService("Stats")
 
-for _, name in { "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
+for _, name in { "Start", "Common", "Shapes", "Screen", "Reshaped", "World", "Effects" } do
 	script:WaitForChild(name)
 end
+local Start = require(script.Start)
+Start.begin() -- the lines below only run for a player who is recorded
 local Common = require(script.Common)
 local ask, hub, remote, gameEvent, player, playerGui, RECORD_WORLD = Common.ask, Common.hub, Common.remote, Common.gameEvent, Common.player, Common.playerGui, Common.RECORD_WORLD
 local RECORD_LIGHTING, RECORD_EFFECTS, RECORD_UI, RECORD_INPUT, RECORD_PLAYERS, WORLD_EVERY, BODY_EVERY = Common.RECORD_LIGHTING, Common.RECORD_EFFECTS, Common.RECORD_UI, Common.RECORD_INPUT, Common.RECORD_PLAYERS, Common.WORLD_EVERY, Common.BODY_EVERY
@@ -97,8 +99,8 @@ end
 -- Turning a batch into text and packing it takes a while when a lot happened, so that work is spread over frames.
 local sending = false
 local function send()
-	local PIECE = 120 -- parts of the world in one line
-	local HANDFUL = 60000 -- letters packed at once
+	local PIECE = 40 -- parts of the world in one line
+	local HANDFUL = 40000 -- letters packed at once
 	if sending then
 		return -- what is new waits in the next batch
 	end
@@ -111,7 +113,7 @@ local function send()
 	local function rest() -- waits for the next frame once this one has had a millisecond of it
 		if os.clock() - began > 0.001 then
 			spent("send", os.clock() - began)
-			task.wait()
+			Common.breather()
 			began = os.clock()
 		end
 	end
@@ -186,18 +188,18 @@ local function addPart(object: Instance)
 	end
 end
 
+local START_SLICE = 0.002 -- seconds a frame for the first look at everything in the game
 local function queueWorld()
 	local camera = workspace.CurrentCamera
 	local eye = if camera then camera.CFrame.Position else Vector3.zero
 	local list = {}
 	-- One by one down the tree. A list of everything in the game would take many MB at the moment a phone has the least to spare.
-	local stack, index = workspace:GetChildren(), 0
+	local stack, began = workspace:GetChildren(), os.clock()
 	while #stack > 0 do
 		local object = table.remove(stack) :: Instance
 		if not object.Parent then
 			continue -- gone since
 		end
-		index += 1
 		for _, child in object:GetChildren() do
 			table.insert(stack, child)
 		end
@@ -214,13 +216,16 @@ local function queueWorld()
 		elseif RECORD_EFFECTS then
 			addEffect(object)
 		end
-		if index % 4000 == 0 then
-			task.wait()
+		if os.clock() - began > START_SLICE then
+			spent("start", os.clock() - began)
+			Common.breather()
+			began = os.clock()
 		end
 	end
 	table.sort(list, function(a, b)
 		return a.score > b.score
 	end)
+	spent("start", os.clock() - began)
 	for index = 1, math.min(#list, WORLD_LIMIT) do
 		table.insert(waiting, list[index].part)
 	end
@@ -237,17 +242,9 @@ end
 local camera = workspace.CurrentCamera
 local viewport = if camera then camera.ViewportSize else Vector2.new(1280, 720)
 local view = Screen.wholeScreen(viewport)
--- A tablet can have a keyboard, and a laptop a touch screen. Roblox says which of them the player is meant to use.
-local touch = UserInputService.TouchEnabled
-if touch and UserInputService.KeyboardEnabled then
-	local ok, preferred = pcall(function()
-		return (UserInputService :: any).PreferredInput
-	end)
-	touch = if ok then preferred == Enum.PreferredInput.Touch else not UserInputService.MouseEnabled
-end
 local start: any = {
 	screen = { math.round(view.X), math.round(view.Y) },
-	device = if touch then "touch" else "desktop",
+	device = Start.device(),
 	clock = r2(Lighting.ClockTime),
 	every = r3(WORLD_EVERY), -- seconds between two places of something that moves
 	body = r3(BODY_EVERY), -- the same for players' bodies
@@ -266,9 +263,18 @@ local function changeView(object: Instance)
 	end
 end
 if RECORD_UI then
-	for _, object in playerGui:GetDescendants() do
-		watchUi(object)
-	end
+	task.defer(function() -- once what is below listens, so nothing is missed in between
+		local before = os.clock()
+		for _, object in playerGui:GetDescendants() do
+			watchUi(object)
+			if os.clock() - before > 0.002 then
+				spent("startUi", os.clock() - before)
+				Common.breather()
+				before = os.clock()
+			end
+		end
+		spent("startUi", os.clock() - before)
+	end)
 end
 playerGui.DescendantAdded:Connect(function(object)
 	watchUi(object)
@@ -492,6 +498,7 @@ end
 
 local frames, second, sample, cameraAt, worldAt, bodyAt, menuSent = 0, os.clock(), 0, 0, 0, 0, 0
 local workedBefore, longest: any = 0, nil
+local usual = 1 / 60 -- how long a frame takes these seconds
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
 -- In RenderStepped, legs or a camera that the game moves could still be where they were a frame ago.
 RunService.PreAnimation:Connect(function()
@@ -499,6 +506,10 @@ RunService.PreAnimation:Connect(function()
 	local dt = os.clock() - hub.frameAt
 	hub.frameAt = os.clock()
 	frames += 1
+	hub.rough = dt > usual * 1.4 + 0.002
+	usual += (math.min(dt, 0.1) - usual) * 0.05
+	hub.slow = usual > 1 / 55 and not Common.RUSH
+	hub.workedAt, hub.allow = hub.worked, if Common.RUSH then 0.006 elseif hub.rough then hub.work * 0.4 else hub.work
 	if Common.RUSH then
 		hub.slice = if dt < 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
 	end
@@ -508,6 +519,17 @@ RunService.PreAnimation:Connect(function()
 		log(froze)
 		if dt > 0.5 and froze.t > 10 and not (longest and longest.ms > froze.ms) then
 			longest = { at = r1(froze.t), ms = froze.ms, own = froze.own, opening = hub.opening }
+		end
+	end
+	if hub.timing then -- the recorder's work in one frame, all jobs together
+		local ms = (hub.worked - workedBefore) * 1000
+		spent("frame", ms / 1000)
+		hub.worked -= ms / 1000
+		hub.cost -= ms / 1000
+		for _, most in { 2, 4, 8 } do
+			if ms > most then
+				spent("over" .. most, 0)
+			end
 		end
 	end
 	workedBefore = hub.worked
