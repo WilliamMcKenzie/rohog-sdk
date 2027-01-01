@@ -2,7 +2,7 @@
 
 Rohog lets Roblox developers replay the last seconds before a player leaves their game. This is the part that goes into the game: one folder of Luau scripts.
 
-> **Status: early.** Rohog is at [rohog.com](https://rohog.com). Only a few people can sign in until Roblox has reviewed the app, so signing in may not work for you yet.
+> **Status: early.** Rohog is at [rohog.com](https://rohog.com).
 
 ## What it records
 
