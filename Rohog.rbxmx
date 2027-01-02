@@ -10,7 +10,7 @@ local TeleportService = game:GetService("TeleportService")
 
 local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
 local KEY = "" -- lets this game send recordings. It can't read any.
-local VERSION = 23 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
+local VERSION = 24 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
 
 -- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
 -- plus one every two seconds while new models and pictures are saved.
@@ -139,7 +139,7 @@ end
 -- parts can go once a newer one covers the window.
 type Part = { full: number?, list: { string }, bytes: number }
 type Session = { id: string, started: number, window: number, head: string, parts: { Part }, stopped: boolean, keyAt: number }
-type Frame = { id: string, number: number, data: string }
+type Frame = { id: string, number: number, data: string, last: boolean? }
 local sessions: { [Player]: Session } = {}
 local queue: { Frame } = {}
 local waiting = 0
@@ -185,13 +185,14 @@ local function submit(session: Session, why: string): boolean
 	end
 	waiting += size
 	for number, data in list do
-		table.insert(queue, { id = session.id, number = number, data = data })
+		table.insert(queue, { id = session.id, number = number, data = data, last = number == #list and #list &gt; 2 }) -- two is an empty recording
 	end
 	return true
 end
 
 -- One request holds many pieces, each marked with its session and its place in it. Rohog skips
 -- pieces it already has, so sending again after a timeout is safe.
+local refused: { [string]: boolean } = {} -- recordings that Rohog didn't take a piece of
 local function post(): boolean
 	if posting then
 		return false
@@ -216,7 +217,13 @@ local function post(): boolean
 			fine = true -- thrown away meanwhile, see switchOff
 		elseif fine or answer.StatusCode == 400 or answer.StatusCode == 413 then
 			for i = 1, count do
-				waiting -= #queue[i].data
+				local frame = queue[i]
+				waiting -= #frame.data
+				if not fine then
+					refused[frame.id] = true
+				elseif frame.last and RunService:IsStudio() and not refused[frame.id] then
+					print("[Rohog] Replay sent. Watch it at " .. ADDRESS .. "/app") -- so whoever sets Rohog up knows that it works
+				end
 			end
 			queue = table.move(queue, count + 1, #queue, 1, {})
 			fine = true
