@@ -2,17 +2,19 @@
 -- Models a game reshapes while it runs, such as melting ice. A model that can't change is never looked at. One built in
 -- code gets a quick look now and then, and only when its shape changed are the triangles that came and went saved.
 local Common = require(script.Parent.Common)
-local log, now, spent, trouble = Common.log, Common.now, Common.spent, Common.trouble
+local log, now, spent, trouble, hub = Common.log, Common.now, Common.spent, Common.trouble, Common.hub
 
 local MOST_SEEN = 2500 -- a model with more solid triangles than this is left out. A mostly see-through model is left out too
 local MOST_FACES = 5000 -- and one with more than this isn't even read
 local SAVED, REFILL = 1200, 200 -- triangles that can be saved at once, and how many more each second, for all models together
-local STEP = 0.75 -- seconds between saves of a model that keeps changing. Longer once those triangles are used up
+local STEP = 0.75 -- seconds between saves of a model that changes. One that goes on changing gets there half as often, or a quarter as often
+-- while the device can't keep up. Longer too once those triangles are used up
 local GRID = 0.1 -- points are rounded to this, in studs. Finer for small models
 local RANGE = 250 -- studs from the camera
 local SLICE = 0.0003 -- seconds a frame
+local SHARE = 0.01 -- most of the time that looking at one model may take. Reading a large one can't be stopped halfway, so on a slow device it waits longer
 
-type Watched = { mesh: any, parts: { BasePart }, due: number, still: number, sum: number?, seen: { [string]: number }?, next: number, whole: boolean, same: number, size: number? }
+type Watched = { mesh: any, parts: { BasePart }, due: number, still: number, busy: number, sum: number?, seen: { [string]: number }?, next: number, whole: boolean, same: number, size: number? }
 local watched: { [any]: Watched } = {}
 
 local Reshaped = {}
@@ -24,7 +26,7 @@ function Reshaped.watch(part: any)
 	end
 	local one = watched[content.Object]
 	if not one then
-		one = { mesh = content.Object, parts = {}, due = 0, still = 0, next = 0, whole = false, same = 0 }
+		one = { mesh = content.Object, parts = {}, due = 0, still = 0, busy = 0, next = 0, whole = false, same = 0 }
 		watched[content.Object] = one
 	end
 	if not table.find(one.parts, part) then
@@ -42,11 +44,12 @@ function Reshaped.again()
 end
 
 function Reshaped.start(world: any)
-	local began = os.clock()
+	local began, worked = os.clock(), 0 -- worked: seconds that the look at this model took so far
 	local function rest()
 		if os.clock() - began > SLICE then
+			worked += os.clock() - began
 			spent("reshaped", os.clock() - began)
-			task.wait()
+			Common.breather()
 			began = os.clock()
 		end
 	end
@@ -83,10 +86,12 @@ function Reshaped.start(world: any)
 		if sum == one.sum or first then
 			one.sum, one.same, one.size = sum, now(), mesh and #mesh:GetVertices() * 65536 + #mesh:GetFaces()
 			one.still += 1
+			one.busy = 0
 			one.due = os.clock() + (if one.still < 20 then 1 else 2)
 			return
 		end
-		one.still, one.due = 0, os.clock() + STEP
+		one.still, one.busy = 0, one.busy + 1
+		one.due = os.clock() + STEP * math.clamp(one.busy / 4, 1, if hub.slow then 4 else 2)
 		room, roomAt = math.min(SAVED, room + (os.clock() - roomAt) * REFILL), os.clock()
 		if room <= 0 then
 			return
@@ -243,7 +248,10 @@ function Reshaped.start(world: any)
 				end
 			end
 			if best and part then
+				worked = 0
 				local ok, problem = pcall(look, best, part)
+				worked += os.clock() - began
+				best.due = math.max(best.due, os.clock() + math.min(worked / SHARE, 5))
 				if not ok then
 					best.due = os.clock() + 30
 					trouble("reshaped", problem)

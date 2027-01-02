@@ -26,7 +26,7 @@ local unseen: { BasePart } = {} -- parts that are hidden for now. They are saved
 
 -- A part tells once that something about it changed, and is asked to tell again after it was looked at. So one that changes
 -- all the time costs no more than one that rests.
-local told = { links = {} :: { [BasePart]: RBXScriptConnection }, now = {} :: { [BasePart]: boolean }, loose = {} :: { BasePart }, at = 1, sweep = 1, waiting = 1, unseen = 1, near = 1, left = 0, far = 0, round = 0, before = 0 }
+local told = { links = {} :: { [BasePart]: RBXScriptConnection }, now = {} :: { [BasePart]: boolean }, loose = {} :: { BasePart }, at = 1, sweep = 1, waiting = 1, unseen = 1, near = 1, left = 0, far = 0, round = 0, before = 0, bends = math.huge }
 function told.listen(part: BasePart)
 	if not told.links[part] then
 		-- Not Once: that never fires for a new Size.
@@ -495,7 +495,7 @@ local function scanWorld()
 	local looked = 0
 	for part in told.now do
 		looked += 1
-		if looked > 100 then
+		if looked > 100 or looked % 10 == 0 and os.clock() - began > 0.001 then
 			break -- the rest is for the next frame
 		end
 		told.now[part] = nil
@@ -658,6 +658,7 @@ local function sampleMoving(more: boolean?)
 		table.insert(list, far[told.far])
 	end
 	local to, any, moved = {}, false, 0
+	local began, most = os.clock(), math.max(Common.room(0.0015), 0.0005)
 	local from, count = told.near, if more then math.min(told.left, #list) else #list
 	if not more then
 		told.before, told.round = told.round, os.clock()
@@ -665,7 +666,7 @@ local function sampleMoving(more: boolean?)
 	told.near, told.left = 1, 0
 	for turn = 1, count do
 		local index = (from + turn - 2) % #list + 1
-		if moved >= MOVING_LIMIT then
+		if moved >= MOVING_LIMIT or turn % 20 == 0 and os.clock() - began > most then
 			told.near, told.left = index, count - turn + 1
 			break
 		end
@@ -811,13 +812,18 @@ local function sampleBends()
 			table.insert(list, part)
 		end
 	end
-	if #list > BEND_LIMIT then
+	if #list > math.min(BEND_LIMIT, told.bends) then
 		table.sort(list, function(a, b)
 			return bending[a].turn < bending[b].turn
 		end)
 	end
+	told.bends = math.huge -- how many there was time for
 	for index = 1, math.min(#list, BEND_LIMIT) do
 		local part = list[index]
+		if index > 1 and os.clock() - clock > 0.0015 then -- the rest moves up, and goes first next time
+			told.bends = index - 1
+			break
+		end
 		local bend = bending[part]
 		bend.looked = clock
 		local origin, pose: any = part.CFrame:Inverse(), {}

@@ -2,7 +2,6 @@
 -- The shapes of models. Each is read or measured once per game, and only sent when the server asks for it.
 local AssetService = game:GetService("AssetService")
 local EncodingService = game:GetService("EncodingService")
-local HttpService = game:GetService("HttpService")
 
 local Common = require(script.Parent.Common)
 local hub, remote, MESH_POINTS, SLICE, SLICE_WAIT, SCAN_HOME, r2 = Common.hub, Common.remote, Common.MESH_POINTS, Common.SLICE, Common.SLICE_WAIT, Common.SCAN_HOME, Common.r2
@@ -57,14 +56,6 @@ local function builtMesh(part: any): string
 end
 
 -- Long reads are spread over frames.
-local sliceAt = 0
-local function breathe()
-	if os.clock() - sliceAt > hub.slice then
-		task.wait()
-		sliceAt = os.clock()
-	end
-end
-
 local function openMesh(content: any): any
 	if content.SourceType == Enum.ContentSourceType.Object then
 		return content.Object or error("this model is gone")
@@ -105,46 +96,53 @@ local function meshKey(mesh: any): string
 end
 
 -- Reads many points, colors or corners of a model in one go. A Roblox that can't do that yet reads them one by one.
-local function readAll(mesh: any, ids: { number }, one: (id: number) -> any): ({ any }, { any }?)
-	if #ids == 0 then
-		return {}, nil
-	end
-	local ok, values, more = pcall(mesh.BatchGetValues, mesh, ids)
-	if ok and values then
-		return values, more
-	end
-	local out = {}
-	for i, id in ids do
-		out[i] = one(id)
-	end
-	return out, nil
-end
-local function readCorners(mesh: any, kind: string, faces: { number }, one: (face: number) -> any): { any }
-	local ok, corners = pcall(function()
-		return mesh:BatchGetFaceAttributes((Enum :: any).MeshAttribute[kind], faces)
+local function readAll(mesh: any, ids: { number }, rest: () -> (), one: (id: number) -> any): ({ any }, { any }?)
+	local out, others = {}, nil :: { any }?
+	Common.handfuls(ids, rest, function(some)
+		local ok, values, more = pcall(mesh.BatchGetValues, mesh, some)
+		if ok and values then
+			table.move(values, 1, #values, #out + 1, out)
+			if more then
+				others = others or {}
+				table.move(more, 1, #more, #others + 1, others)
+			end
+			return
+		end
+		for _, id in some do
+			table.insert(out, one(id))
+		end
 	end)
-	if ok and corners then
-		return corners
-	end
+	return out, others
+end
+local function readCorners(mesh: any, kind: string, faces: { number }, rest: () -> (), one: (face: number) -> any): { any }
 	local out = {}
-	for i, face in faces do
-		out[i] = one(face)
-	end
+	Common.handfuls(faces, rest, function(some)
+		local ok, corners = pcall(function()
+			return mesh:BatchGetFaceAttributes((Enum :: any).MeshAttribute[kind], some)
+		end)
+		if ok and corners then
+			table.move(corners, 1, #corners, #out + 1, out)
+			return
+		end
+		for _, face in some do
+			table.insert(out, one(face))
+		end
+	end)
 	return out
 end
-local function readMesh(mesh: any): any
-	sliceAt = os.clock()
+local function readMesh(mesh: any, rest: () -> ()): any
 	local vertices = mesh:GetVertices()
 	local out: any = { points = {}, faces = {} }
 	local index, palette, colorAt, faceColors = {}, {}, {}, {}
 	local colorName: { [number]: string } = {}
 	local ids = mesh:GetColors()
-	local shades, alphas = readAll(mesh, ids, function(id)
+	local shades, alphas = readAll(mesh, ids, rest, function(id)
 		return mesh:GetColor(id)
 	end)
 	for i, id in ids do
 		local alpha = (if alphas then alphas[i] else mesh:GetColorAlpha(id)) or 1
 		colorName[id] = hex(shades[i] or Color3.new(1, 1, 1)) .. if alpha < 0.995 then string.format("%02x", math.round(alpha * 255)) else ""
+		rest()
 	end
 	local function colorIndex(color: number?): number
 		local text = if color then colorName[color] or "#ffffff" else "#ffffff"
@@ -154,7 +152,7 @@ local function readMesh(mesh: any): any
 		end
 		return colorAt[text]
 	end
-	local places = readAll(mesh, vertices, function(id)
+	local places = readAll(mesh, vertices, rest, function(id)
 		return mesh:GetPosition(id)
 	end)
 	for i, vertex in vertices do
@@ -163,13 +161,13 @@ local function readMesh(mesh: any): any
 		table.insert(out.points, r3(p.X))
 		table.insert(out.points, r3(p.Y))
 		table.insert(out.points, r3(p.Z))
-		breathe()
+		rest()
 	end
 	local list = mesh:GetFaces()
-	local corners = readCorners(mesh, "Vertex", list, function(face)
+	local corners = readCorners(mesh, "Vertex", list, rest, function(face)
 		return mesh:GetFaceVertices(face)
 	end)
-	local tints = readCorners(mesh, "Color", list, function(face)
+	local tints = readCorners(mesh, "Color", list, rest, function(face)
 		return mesh:GetFaceColors(face)
 	end)
 	for at, around in corners do
@@ -180,7 +178,7 @@ local function readMesh(mesh: any): any
 				table.insert(faceColors, colorIndex(colors[corner]))
 			end
 		end
-		breathe()
+		rest()
 	end
 	if #palette > 1 or palette[1] ~= "#ffffff" then
 		out.palette, out.faceColors = palette, faceColors
@@ -199,7 +197,7 @@ local function readMesh(mesh: any): any
 				table.insert(out.joints, if joints[k] then order[joints[k]] or 0 else 0)
 				table.insert(out.weights, if joints[k] then r2(weights[k] or 0) else 0)
 			end
-			breathe()
+			rest()
 		end
 	end
 	return out
@@ -397,7 +395,7 @@ work(function()
 				task.wait()
 			else
 				Common.breather()
-				for _ = 2, if not hub.slow then 1 elseif lastScore < STANDS_OUT then math.min(2, hub.modelGap) else hub.modelGap do
+				for _ = 2, if not hub.slow then 1 elseif lastScore < STANDS_OUT then math.min(2, hub.modelGap) else math.max(hub.gap, hub.modelGap) do
 					task.wait()
 					if hub.menuOpen or not hub.slow then
 						break
@@ -433,7 +431,7 @@ work(function()
 		local shape = if key then shapes[key] else nil
 		if key and shape then
 			local ok, problem = pcall(function()
-				local out: any
+				local out: any, rest: any = nil, nil
 				if shape.data then
 					out = nil
 				elseif shape.part then
@@ -442,14 +440,17 @@ work(function()
 					out = scanShape(copy)
 				else
 					local mesh = openMesh(shape.content)
-					local fine, result = pcall(readMesh, mesh)
+					rest = Common.turns("read") -- from here, as Roblox's own time isn't ours
+					local fine, result = pcall(readMesh, mesh, rest)
 					closeMesh(mesh, shape.content)
 					if not fine then
 						error(result, 0)
 					end
 					out = result
 				end
-				local data = shape.data or pack(HttpService:JSONEncode(out))
+				rest = rest or Common.turns("read")
+				local data = shape.data or pack(Common.encodeSlowly(out, rest), true)
+				rest(true)
 				local size = buffer.len(data)
 				local count = math.ceil(size / SLICE)
 				for i = 1, count do

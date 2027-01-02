@@ -165,10 +165,28 @@ local function send()
 	ask()
 end
 
-local function guard(name: string, action: (more: boolean?) -> (), more: boolean?)
+-- How often something is looked at also depends on what that costs on this device. All looks of one kind together may take a small
+-- share of the time (hub.share), so a look that took long waits longer for its next turn. That holds for anything that changes a
+-- lot: moving parts, busy menus, a crowd. When this frame has no room left, a look that can wait goes to one of the next frames.
+local taken: { [string]: number } = {} -- seconds each kind took since its last turn
+local turnAt: { [string]: number } = {}
+local SELDOM = 0.7 -- seconds, and the longest it waits because of this
+local function due(name: string, every: number, soon: boolean?): boolean
+	local past, cost = hub.frameAt - (turnAt[name] or 0), (taken[name] or 0) / hub.share
+	if not (soon and cost <= every) and past < math.max(every, math.min(cost, SELDOM)) then
+		return false
+	elseif past < every + 0.2 and hub.worked - hub.workedAt > hub.allow then
+		return false
+	end
+	turnAt[name], taken[name] = hub.frameAt, 0
+	return true
+end
+local function guard(name: string, action: (more: boolean?) -> (), more: boolean?, kind: string?)
 	local before = os.clock()
 	local ok, problem = pcall(action, more)
-	spent(name, os.clock() - before)
+	local took = os.clock() - before
+	spent(name, took)
+	taken[kind or name] = (taken[kind or name] or 0) + took
 	if not ok then
 		trouble(name, problem)
 	end
@@ -391,9 +409,9 @@ end)
 -- The whole picture as it is now, a little per frame. Anything that changes meanwhile is in the
 -- normal batches too, and those say where things ended up, so nothing is lost.
 local function sendKey()
-	local KEY_PER_FRAME = 60
-	local KEY_SIZE = 90000 -- characters sent at once, before packing
-	local KEY_WAIT = 0.8 -- seconds between those, so a phone's connection stays free
+	local KEY_ROWS = 40 -- things in one line
+	local KEY_SIZE = 45000 -- characters sent at once, before packing
+	local KEY_WAIT = 0.4 -- seconds between those, so a phone's connection stays free
 	remote:FireServer("key")
 	Reshaped.again()
 	local used: { [any]: boolean } = {}
@@ -406,25 +424,30 @@ local function sendKey()
 	for _, limb in limbs do
 		limb.last = "" -- the next look at each body says everything again
 	end
-	local lines, size = {}, 0
+	local lines, size, rest = {}, 0, Common.turns("key")
 	local function add(out: any)
 		local line = HttpService:JSONEncode(out)
 		table.insert(lines, line)
 		size += #line
+		rest()
 	end
 	local function flush(all: boolean)
 		if #lines > 0 and (all or size > KEY_SIZE) then
 			fire(table.concat(lines, "\n") .. "\n")
 			lines, size = {}, 0
+			rest(true)
 			task.wait(KEY_WAIT)
+			rest = Common.turns("key")
 		end
 	end
 	local list: { any } = {}
 	local function spread(name: string)
-		if #list >= KEY_PER_FRAME then
+		if #list % 10 == 0 then
+			rest()
+		end
+		if #list >= KEY_ROWS then
 			add({ [name] = list })
 			list = {}
-			task.wait()
 			flush(false)
 		end
 	end
@@ -496,7 +519,7 @@ if RECORD_WORLD and Common.setting("RecordReshaped", true) then
 	Reshaped.start(world)
 end
 
-local frames, second, sample, cameraAt, worldAt, bodyAt, menuSent = 0, os.clock(), 0, 0, 0, 0, 0
+local frames, second, sample, cameraAt, worldAt, menuSent = 0, os.clock(), 0, 0, 0, 0
 local workedBefore, longest: any = 0, nil
 local usual = 1 / 60 -- how long a frame takes these seconds
 -- PreAnimation comes right after everything the game does for a frame it is about to show, so what is read here is what the player sees.
@@ -509,6 +532,9 @@ RunService.PreAnimation:Connect(function()
 	hub.rough = dt > usual * 1.4 + 0.002
 	usual += (math.min(dt, 0.1) - usual) * 0.05
 	hub.slow = usual > 1 / 55 and not Common.RUSH
+	hub.share = (if Common.RUSH then 0.05 elseif hub.slow then 0.0075 else 0.015) * hub.work / 0.0025
+	-- Frames that are long while models are opened may be long because of it, so then those wait longer for each other.
+	hub.gap = if hub.slow and hub.rough and hub.opening > 0 then math.min(hub.gap + 1, 4) else math.max(hub.gap - 0.05, 1)
 	hub.workedAt, hub.allow = hub.worked, if Common.RUSH then 0.006 elseif hub.rough then hub.work * 0.4 else hub.work
 	if Common.RUSH then
 		hub.slice = if dt < 0.02 then 0.002 else 0.0005 -- less as soon as the game isn't smooth
@@ -541,14 +567,16 @@ RunService.PreAnimation:Connect(function()
 	-- Bodies are also looked at whenever other things are, and everything once more before it is sent: then what hangs on a body
 	-- fits it, and a recording that stops ends with everything at the same moment.
 	local leaving = clock - second >= 1
-	local others = leaving or clock - worldAt >= WORLD_EVERY
+	local others = due("moving", WORLD_EVERY, leaving)
 	if leaving or clock - cameraAt >= 1 / 30 then
 		cameraAt = clock
 		guard("camera", sampleCamera)
 	end
+	if due("ui", SAMPLE) then
+		guard("ui", lookAtUi)
+	end
 	if clock - sample >= SAMPLE then
 		sample = clock
-		guard("ui", lookAtUi)
 		guard("signs", sampleSigns)
 		if RECORD_INPUT then
 			guard("cursor", sampleCursor)
@@ -560,23 +588,22 @@ RunService.PreAnimation:Connect(function()
 			changeScreen(current.ViewportSize)
 		end
 	end
-	guard("uiRead", readUi)
-	if (others or clock - bodyAt >= BODY_EVERY) and RECORD_PLAYERS then
-		bodyAt = clock
+	guard("uiRead", readUi, nil, "ui")
+	if RECORD_PLAYERS and due("bodies", BODY_EVERY, others) then
 		guard("bodies", sampleBodies)
 	end
 	if others then
 		worldAt = clock
 		guard("moving", sampleMoving)
-		if RECORD_PLAYERS then
-			guard("bends", sampleBends)
-		end
-		if RECORD_LIGHTING then
-			guard("lamps", sampleLamps)
-			guard("lighting", sampleLighting)
-		end
 	elseif told.left > 0 and clock - worldAt < 0.1 then
 		guard("moving", sampleMoving, true)
+	end
+	if RECORD_PLAYERS and due("bends", WORLD_EVERY, others) then
+		guard("bends", sampleBends)
+	end
+	if RECORD_LIGHTING and due("lighting", WORLD_EVERY) then
+		guard("lamps", sampleLamps, nil, "lighting")
+		guard("lighting", sampleLighting)
 	end
 	if leaving then
 		table.insert(hub.batch.stats, {

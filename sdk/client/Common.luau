@@ -1,6 +1,7 @@
 --!strict
 -- What every part of the recorder uses: the settings, the clock, the batch that is being filled, and how names are kept out.
 local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
 local EncodingService = game:GetService("EncodingService")
 
 local root = script.Parent.Parent
@@ -76,6 +77,8 @@ local hub = {
 	slow = false, -- the device can't keep up with the game at the moment, as most phones right after joining
 	modelGap = math.clamp(tonumber(told.modelGap) or 1, 1, 30), -- frames from one opened model to the next while the device is slow
 	work = math.clamp(tonumber(told.work) or 2.5, 0.5, 2.5) / 1000, -- seconds a frame for work that can wait. Both are set by Rohog
+	share = 0.015, -- how much of the time each kind of look may take, see due in the main script. Less while the game struggles
+	gap = 1, -- see modelGap: what it is at the moment
 	menuOpen = false, -- Roblox's own menu, where players leave
 	changed = function(_object: Instance) end, -- see markUi
 	describeView = nil :: ((any) -> any)?, lit = nil :: any,
@@ -551,6 +554,47 @@ local function breather()
 	end
 end
 
+-- For a job that takes longer than one frame has room for. It calls this between its steps, and once its time in this frame is used
+-- up, the rest waits for the next frame with room.
+local function turns(name: string): (over: boolean?) -> ()
+	local began, most = os.clock(), room(hub.slice)
+	return function(over: boolean?)
+		local took = os.clock() - began
+		if over then
+			spent(name, took)
+		elseif took > most then
+			spent(name, took)
+			breather()
+			began, most = os.clock(), room(hub.slice)
+		end
+	end
+end
+-- A call to Roblox can't be stopped halfway, so long lists are handled this many at a time.
+local HANDFUL = 1500
+local function handfuls(list: { any }, rest: () -> (), action: (some: { any }) -> ())
+	for first = 1, #list, HANDFUL do
+		action(if #list <= HANDFUL then list else table.move(list, first, math.min(first + HANDFUL - 1, #list), 1, {}))
+		rest()
+	end
+end
+-- The same text as JSONEncode gives, for a table whose long lists would take too long in one go.
+local function encodeSlowly(out: { [string]: any }, rest: () -> ()): string
+	local said = {}
+	for key, value in out do
+		if type(value) == "table" and #value > HANDFUL then
+			local pieces = {}
+			handfuls(value, rest, function(some)
+				table.insert(pieces, string.sub(HttpService:JSONEncode(some), 2, -2))
+			end)
+			table.insert(said, HttpService:JSONEncode(key) .. ":[" .. table.concat(pieces, ",") .. "]")
+		else
+			table.insert(said, HttpService:JSONEncode(key) .. ":" .. HttpService:JSONEncode(value))
+			rest()
+		end
+	end
+	return "{" .. table.concat(said, ",") .. "}"
+end
+
 -- What goes wrong in the game's own scripts on this device: when, in which script, on which line, and what it said.
 -- The same line failing again within one batch (about a second) only raises count, so a script that fails every frame
 -- stays one short row a second and the replay still shows how long it went on. facts.errors counts every one.
@@ -632,10 +676,10 @@ game:GetService("ScriptContext").Error:Connect(function(message: string, trace: 
 	end
 end)
 
-local function pack(text: string): buffer
+local function pack(text: string, quick: boolean?): buffer
 	local plain = buffer.fromstring(text)
 	local ok, small = pcall(function()
-		return EncodingService:CompressBuffer(plain, Enum.CompressionAlgorithm.Zstd, 3)
+		return EncodingService:CompressBuffer(plain, Enum.CompressionAlgorithm.Zstd, if quick then 1 else 3)
 	end)
 	return if ok then small else plain
 end
@@ -650,5 +694,5 @@ return {
 	r2 = r2, r3 = r3, hex = hex, inksOf = inksOf, stylesOf = stylesOf, assetId = assetId,
 	want = want, pictureId = pictureId, newBatch = newBatch, log = log, trouble = trouble, newId = newId,
 	clean = clean, hideNames = hideNames, holdsName = holdsName, rows = rows, noticePerson = noticePerson, kinds = kinds, kindOf = kindOf, hidePeople = hidePeople,
-	place = place, pack = pack, spent = spent, room = room, breather = breather,
+	place = place, pack = pack, spent = spent, room = room, breather = breather, turns = turns, handfuls = handfuls, encodeSlowly = encodeSlowly,
 }

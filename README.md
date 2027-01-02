@@ -110,6 +110,7 @@ Event names keep their underscores. Names of players who are or were in the serv
 ## What it costs your game
 
 - **Requests:** at most about 90 a minute per server, out of the 500 Roblox allows. About 60 are for recordings and 30 for new models and pictures. In a Studio test, models and pictures can take up to about 240 a minute. Settings and the numbers of players who aren't recorded add about one every few minutes.
+- **Limits:** work that can wait stops when its time in a frame is up, and goes on in the next one. Long jobs are cut into pieces, and the longest piece in tests on a Mac took about 5 ms, when a large new model is read. What changes a lot, such as many moving parts, busy menus or models your game reshapes, is looked at less often when looking takes long on that device, and less again while the game runs below 55 FPS. Replays are then a bit less smooth. Not measured on a phone yet.
 - **On phones:** on a Galaxy S10, in a game with about 500 models made by scripts, a recorded player got about 10 more short stutters in the first 25 seconds (50 instead of 40). For a player who wasn't recorded there was no measurable difference. This was measured with a slightly older version.
 - **Memory on the server:** at most 8 MB per player. A longer recording is dropped.
 - **If Rohog can't be reached** when a server starts, nobody is recorded. It tries again every two minutes, or not at all in Studio.

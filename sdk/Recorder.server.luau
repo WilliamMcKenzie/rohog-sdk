@@ -10,7 +10,7 @@ local TeleportService = game:GetService("TeleportService")
 
 local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
 local KEY = "" -- lets this game send recordings. It can't read any.
-local VERSION = 24 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
+local VERSION = 25 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
 
 -- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
 -- plus one every two seconds while new models and pictures are saved.
