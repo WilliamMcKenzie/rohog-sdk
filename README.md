@@ -22,6 +22,8 @@ It doesn't record sound, voice, or the chat window. Of Roblox's own menu it only
 
 **Who is recorded:** Rohog's server sets the share of players, and the game server picks when each one joins. In a Studio test everyone is recorded. Of a player who isn't picked, only these numbers are sent: how long they stayed, how they left, touch or desktop, average and lowest FPS, highest memory, and how many errors there were. Players who leave while the game is still loading are only counted, by how many seconds they stayed.
 
+**Games with several servers or places:** a player who is teleported to another server didn't leave, so the first server makes no replay and no session for them. It only sends how long they were there. The server where they really leave reports them, and the time it gives starts when they arrived there. Someone who quits while a teleport is loading isn't counted.
+
 **How much is sent:** the game server holds each recording in memory and sends it when the player leaves. It sends at least the last 15 seconds, and usually up to about 80, because a replay has to start from a full picture and those are made once a minute. The Rohog server sets the length. Average and lowest FPS, highest memory and the error count cover the whole session.
 
 ## What it hides

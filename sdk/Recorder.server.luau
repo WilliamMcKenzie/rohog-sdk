@@ -6,10 +6,11 @@ local EncodingService = game:GetService("EncodingService")
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
 
 local ADDRESS = "http://localhost:4870" -- filled in by sdk/build.py
 local KEY = "" -- lets this game send recordings. It can't read any.
-local VERSION = 22 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
+local VERSION = 23 -- goes up with every release. Rohog only says when there is a newer one: nothing here updates itself.
 
 -- Roblox gives a server 500 requests a minute, shared with the game. This stays under 60,
 -- plus one every two seconds while new models and pictures are saved.
@@ -739,13 +740,20 @@ end
 ------------------------------------------------------------------------------------- Counting
 
 -- Players who weren't recorded, and how long those stayed who left before Rohog had started on their device: no name, no ID.
--- Both are small lists that go to Rohog every few minutes (countEvery), and when the server closes.
+-- And how long those were here who a teleport took to another server: they didn't leave the game, so they are no session and have
+-- no replay here. All are small lists that go to Rohog every few minutes (countEvery), and when the server closes.
 local MOST_AT_ONCE = 1000
 local MOST_COUNTED = 5000 -- kept while Rohog can't be reached
 local gone: { any } = {}
-local tooSoon: { number } = {}
-local soonId: string? = nil -- the name of the list on its way. Sent again it has the same one, so it can't count twice.
-local soonCount = 0
+-- id is the name of what is on its way, the first count of the list. Sent again it has the same one, so it can't count twice.
+type Times = { path: string, list: { number }, id: string?, count: number }
+local tooSoon: Times = { path = "/v1/early", list = {}, id = nil, count = 0 }
+local moved: Times = { path = "/v1/moved", list = {}, id = nil, count = 0 } -- a Rohog that doesn't know this yet says so, and that is fine
+local function note(times: Times, since: number)
+	if #times.list < MOST_COUNTED then
+		table.insert(times.list, math.round((os.clock() - since) * 10) / 10)
+	end
+end
 local joined: { [Player]: number } = {}
 local closing = false
 
@@ -769,15 +777,16 @@ local function sendCounts(): boolean
 			gone = table.move(gone, count + 1, #gone, 1, {})
 		end
 	end
-	while fine and told.on and #tooSoon > 0 do
-		local list = tooSoon
-		if not soonId then
-			soonId, soonCount = newId(), math.min(#list, MOST_AT_ONCE)
-		end
-		fine = tell("/v1/early", { id = soonId, seconds = table.move(list, 1, soonCount, 1, {}) })
-		if fine and list == tooSoon then
-			tooSoon = table.move(tooSoon, soonCount + 1, #tooSoon, 1, {})
-			soonId = nil
+	for _, times in { tooSoon, moved } do
+		while fine and told.on and #times.list > 0 do
+			local list = times.list
+			if not times.id then
+				times.id, times.count = newId(), math.min(#list, MOST_AT_ONCE)
+			end
+			fine = tell(times.path, { id = times.id, seconds = table.move(list, 1, times.count, 1, {}) })
+			if fine and list == times.list then
+				times.list, times.id = table.move(list, times.count + 1, #list, 1, {}), nil
+			end
 		end
 	end
 	telling = false
@@ -816,7 +825,27 @@ local function pick(player: Player)
 	end
 end
 
+-- Roblox doesn't say that someone left by teleport. It does say when one starts and when it fails: this server hears of its own, and
+-- the device tells of the rest. Who goes within a minute of a start that didn't fail was moved.
+local MOVE_LIMIT = 60
+local moving: { [Player]: number } = {}
+local function teleports(player: Player, state: Enum.TeleportState)
+	moving[player] = if state == Enum.TeleportState.Failed or player.Parent ~= Players then nil else os.clock()
+end
+TeleportService.TeleportInitFailed:Connect(function(player: Player)
+	moving[player] = nil
+end)
+local function watchTeleports(player: Player)
+	player.OnTeleport:Connect(function(state: Enum.TeleportState)
+		teleports(player, state)
+	end)
+end
+for _, player in Players:GetPlayers() do
+	watchTeleports(player)
+end
+
 Players.PlayerAdded:Connect(function(player: Player)
+	watchTeleports(player)
 	if told.on or not ready then
 		joined[player] = os.clock()
 	end
@@ -844,6 +873,11 @@ remote.OnServerEvent:Connect(function(player: Player, what: unknown, a: unknown,
 		return
 	elseif what == "facts" then
 		facts(player, a, b)
+		return
+	elseif what == "teleport" then
+		if typeof(a) == "EnumItem" and a.EnumType == Enum.TeleportState then
+			teleports(player, a :: any)
+		end
 		return
 	end
 	local session = sessions[player]
@@ -875,11 +909,19 @@ local function finish(player: Player, why: string, byThemselves: boolean?)
 	early[player] = nil
 	local since, one = joined[player], counted[player]
 	joined[player], counted[player] = nil, nil
-	-- Only someone who left by themselves: not when they were kicked, and not when the server closes.
-	if since and byThemselves and not closing and ready and newer and told.on and not RunService:IsStudio() and #tooSoon < MOST_COUNTED then
-		table.insert(tooSoon, math.round((os.clock() - since) * 10) / 10)
+	local went = why == "left" and os.clock() - (moving[player] or -MOVE_LIMIT) < MOVE_LIMIT
+	moving[player] = nil
+	if went and newer and told.on then
+		local here = if sessions[player] then sessions[player].started elseif one then one.started else since
+		if here then
+			note(moved, here)
+		end
 	end
-	if one and #gone < MOST_COUNTED then
+	-- Only someone who left by themselves: not when they were kicked, and not when the server closes.
+	if since and byThemselves and not went and not closing and ready and newer and told.on and not RunService:IsStudio() then
+		note(tooSoon, since)
+	end
+	if one and not went and #gone < MOST_COUNTED then
 		table.insert(gone, { id = one.id, leftAt = math.round((os.clock() - one.started) * 10) / 10, why = why, device = one.device, studio = RunService:IsStudio(), facts = one.facts })
 	end
 	for key, who in holder do
@@ -903,7 +945,7 @@ local function finish(player: Player, why: string, byThemselves: boolean?)
 	if session then
 		sessions[player] = nil
 		-- One whose recording was dropped still played, so it counts like the others.
-		if not submit(session, why) and newer and #gone < MOST_COUNTED then
+		if not went and not submit(session, why) and newer and #gone < MOST_COUNTED then
 			table.insert(gone, { id = session.id, leftAt = math.round((os.clock() - session.started) * 10) / 10, why = why, device = device, studio = RunService:IsStudio() })
 		end
 	end
@@ -991,7 +1033,8 @@ function switchOff()
 		remote:FireClient(player, "stop")
 	end
 	sessions, counted, joined = {}, {}, {}
-	queue, waiting, gone, tooSoon, soonId = {}, 0, {}, {}, nil
+	queue, waiting, gone = {}, 0, {}
+	tooSoon.list, tooSoon.id, moved.list, moved.id = {}, nil, {}, nil
 	for _, item in outbox do
 		known[item.key], queuedRead[item.key] = nil, nil
 	end

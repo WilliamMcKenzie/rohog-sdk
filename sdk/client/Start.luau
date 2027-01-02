@@ -1,9 +1,11 @@
 --!strict
 -- The first thing that runs on a player's device. It tells the game's server that Rohog is here, and hears whether this player is
 -- recorded. Someone who isn't only has a few numbers measured here, and none of the other modules is ever loaded.
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ScriptContext = game:GetService("ScriptContext")
 local Stats = game:GetService("Stats")
+local TeleportService = game:GetService("TeleportService")
 local UserInputService = game:GetService("UserInputService")
 
 local root = script.Parent.Parent
@@ -77,6 +79,16 @@ local function begin(): boolean
 		elseif what == "stop" then
 			-- Rohog was switched off for this game. With its script gone, nothing of it runs on this device any more.
 			script.Parent:Destroy()
+		end
+	end)
+	-- Someone who is moved to another server of the game isn't leaving it. Most of this only the device is told.
+	local player = Players.LocalPlayer
+	player.OnTeleport:Connect(function(state: Enum.TeleportState)
+		remote:FireServer("teleport", state)
+	end)
+	TeleportService.TeleportInitFailed:Connect(function(who: Instance)
+		if who == player then
+			remote:FireServer("teleport", Enum.TeleportState.Failed)
 		end
 	end)
 	remote:FireServer("ready", device())
