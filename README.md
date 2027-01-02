@@ -46,21 +46,21 @@ To hide more, select any UI object in Studio and add a boolean attribute `RohogP
 
 ## Add it to your game
 
-You need a coding agent that can run Luau in Roblox Studio. Without one, see below.
+You need a coding agent connected to Roblox Studio (MCP), and Python 3. Without them, see below.
 
 1. Go to [rohog.com](https://rohog.com) and sign in with Roblox.
 2. Choose **Add a game**, name it, and press **Get the prompt**.
-3. Open your game in Studio, and give the prompt to your coding agent. It adds one folder named `Rohog` to Workspace and turns on Allow HTTP Requests.
-4. Press Play, play for about 20 seconds, and press Stop. Your first replay shows up in Rohog.
+3. Open your game in Studio, and give the prompt to your coding agent. It downloads this recorder and a short script, [add-rohog.py](https://rohog.com/add-rohog.py). The script adds one folder named `Rohog` to Workspace, in place of an older one, and turns on Allow HTTP Requests.
+4. Press Play, play for about 20 seconds, and press Stop. The output says `[Rohog] Replay sent`, and your first replay shows up in Rohog.
 5. Before you publish, check that both of these are on under **File > Experience Settings > Security**:
    - **Allow HTTP Requests**, so Rohog can send replays.
    - **Allow Mesh / Image APIs**, so it can read models and pictures.
 
 The prompt has your game's key in it, and it's only shown once. The key can only add recordings to your game and can't read any. Still, keep it private: don't put the prompt, the filled-in recorder, or a place that contains it in a public repository or an uncopylocked game. If it gets out, get a new prompt in Rohog. That turns the old key off, so the recorder has to be added again.
 
-### Without a coding agent
+### Without a coding agent or Python
 
-The prompt also has a `curl` command that downloads `Rohog.rbxmx` with your key filled in. Run it in a terminal, drag the file into the Studio window, turn on both settings above, and go on with step 4.
+The last `curl` command in the prompt downloads `Rohog.rbxmx` with your key filled in. Run it in a terminal, drag the file into the Studio window, turn on both settings above, and go on with step 4.
 
 You can also build that file from this repository with Python 3. The key is in the prompt, after `Bearer`. This writes `Rohog.private.rbxmx`:
 
